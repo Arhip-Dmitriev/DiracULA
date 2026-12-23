@@ -5068,6 +5068,24 @@ def _integer_parts(u: Expr, m: Expr) -> Iterator[tuple[Expr, Expr]]:
         yield whole, expand(u - m * whole)
 
 
+def integral(w: Expr) -> bool:
+    """Whether ``w`` is provably an integer: by its terms, by a :func:`divisible` fact, or as
+    a polynomial in one integer symbol whose finite differences at 0 are integers."""
+    if any(rest == 0 for _, rest in _integer_parts(w, sympy.S.One)):
+        return True
+    if len(w.free_symbols) != 1:
+        return False
+    (x,) = w.free_symbols
+    if not (x.is_integer and w.is_polynomial(x)):
+        return False
+    step = w
+    while step != 0:
+        if not step.subs(x, 0).is_integer:
+            return False
+        step = expand(step.subs(x, x + 1) - step)
+    return True
+
+
 def _unread_first(bound: Sequence[Bound], value: Expr) -> list[Bound]:
     """``bound`` with each pair of nested ranges ``j in a..b``, ``k in c..j+s`` or
     ``k in j+s..c``, k read by ``value`` and j not, written as k over its joint range and j

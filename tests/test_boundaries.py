@@ -25,7 +25,7 @@ import sympy
 
 from diracula import pathsum as P
 from diracula.embed import Program
-from diracula.lang import Interpreter
+from diracula.lang import Interpreter, LangError
 
 
 def value(source: str, **at: int) -> complex:
@@ -350,3 +350,16 @@ class TestComparisons:
             "show(|p> == |q>)"
         )
         assert "true" not in out
+class TestRangeWidths:
+    @pytest.mark.parametrize("size", ["2^(n/2)", "n*2^m"])
+    def test_a_width_that_may_be_no_integer(self, size: str) -> None:
+        with pytest.raises(LangError, match="may not be an integer"):
+            Interpreter().execute(f"var n, m\n|s> = sum(x in 0..{size}){{ |x> }}")
+
+    @pytest.mark.parametrize(
+        ("fact", "size"), [("assume n % 2 == 0", "2^(n/2)"), ("", "2^(n*(n-1)/2)")]
+    )
+    def test_an_integer_width(self, fact: str, size: str) -> None:
+        source = f"var n\n{fact}\n|s> = sum(x in 0..{size}){{ |x> }}\nvar r = <s|s>"
+        for n in (0, 2, 4):
+            assert value(source, n=n) == 2 ** (n // 2 if fact else n * (n - 1) // 2)

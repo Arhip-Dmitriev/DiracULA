@@ -997,6 +997,15 @@ def _concrete_width(top: int, d: int) -> sympy.Expr:
 
 
 def _range_width(lo: sympy.Expr, hi: sympy.Expr, d: sympy.Expr) -> sympy.Expr:
+    """The digits of base ``d`` that number ``lo..hi``, a provable integer."""
+    w = _range_digits(lo, hi, d)
+    if not P.integral(w):
+        text = f"cannot infer a register width from the range 0..{hi}: {w} may not be an integer"
+        raise LangTypeError(text.replace("**", "^"))
+    return w
+
+
+def _range_digits(lo: sympy.Expr, hi: sympy.Expr, d: sympy.Expr) -> sympy.Expr:
     if lo != 0:
         if hi.is_Integer and d.is_Integer:
             return _concrete_width(int(hi), int(d))

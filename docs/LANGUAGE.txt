@@ -738,28 +738,29 @@ status 1.
 
     certify NAME[, NAME...]
 
-writes, for each name, a Lean 4 file stating and proving that the value the program computes
-for NAME equals the closed form the engine prints, for every value of the size symbols,
-parameters and output registers within the bounds the file states (LEAN.txt, section 3). NAME is a state, a scalar variable or
-a variable holding a measured distribution. The file is <script>_<name>.lean next to the
-script, or in the directory given by --certify (SHELL.txt, section 3.5), with s_ before a
-script name that does not begin with a letter; a name certified again gets a numbered file. One line is printed per name:
+writes, for each name, a Lean 4 file stating and proving that the value the program computes for
+NAME equals the closed form the engine prints, for every value of the size symbols, parameters and
+output registers within the bounds the file states (LEAN.txt, section 3). NAME is a state, a
+scalar variable or a variable holding a measured distribution. The file is <script>_<name>.lean
+next to the script, or in the directory given by --certify (SHELL.txt, section 3.5), with s_
+before a script name that does not begin with a letter; a name certified again gets a numbered
+file. One line is printed per name:
 
     lean: wrote FILE (N axioms: NAMES)
     lean: wrote FILE (N axioms: NAMES; for BOUNDS)
 
-A result outside the certified fragment is an error, "cannot certify NAME: REASON", and no
-file is written. LEAN.txt, section 7, lists what a file leaves unproved. normalise of a ket
-is certified, alone and inside a larger expression, when the norm is a positive constant
-times powers of square roots of the dimensions. The following cannot be certified: rand and
-arg, a while or if whose condition depends on a value that is not concrete, a result that
-reads a variable holding an inner product, a trace or a measurement, directly or in a
-condition or loop bound (an assert may read an inner product or a trace whose states are
-unchanged since), a result that reads a gate, function or channel defined twice in the run
-(LEAN.txt, section 4), normalise of a bra or of a density matrix, normalise by a norm that
-depends on a complex parameter, floating-point format specs, states assigned from Python,
-and results whose proof needs an identity the normaliser does not prove (LEAN.txt, section
-10).
+A result outside the certified fragment is an error, "cannot certify NAME: REASON", and no file is
+written. LEAN.txt, section 7, lists what a file leaves unproved. normalise of a ket is certified,
+alone and inside a larger expression, when the norm is a positive constant times powers of square
+roots of the dimensions. The following cannot be certified: rand and arg, a while or if whose
+condition depends on a value that is not concrete, a result that reads a variable holding an inner
+product, a trace or a measurement, directly or in a condition or loop bound (an assert may read an
+inner product or a trace whose states are unchanged since), a result that reads a gate, function
+or channel defined twice in the run (LEAN.txt, section 4), normalise of a bra or of a density
+matrix, normalise by a norm that depends on a complex parameter, a distribution with an outcome
+not shown to be a level of its register, such as measure |1>_(2^n) without assume n >= 1,
+floating-point format specs, states assigned from Python, and results whose proof needs an
+identity the normaliser does not prove (LEAN.txt, section 10).
 
 A condition of ifelse is certified when it compares integer expressions with ==, !=, <, <=, >
 or >=, joined by and, or, not, over summation indices, the values of a gate's registers and

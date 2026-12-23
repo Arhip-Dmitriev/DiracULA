@@ -1,0 +1,116 @@
+# Copyright 2026 Arkhip A. Dmitriev
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Symbolic results at boundary values (empty registers, zero symbols, bases that are not a
+power of 2), against sums written out in Python."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+import pytest
+import sympy
+
+from diracula.lang import Interpreter
+
+
+def value(source: str, **at: int) -> complex:
+    """The scalar ``r`` of the program ``source`` at the symbol values ``at``."""
+    return values(source, [at])[0]
+
+
+def values(source: str, points: list[dict[str, int]]) -> list[complex]:
+    """The scalar ``r`` of the program ``source`` at each of ``points``."""
+    interp = Interpreter()
+    interp.execute(source)
+    e = sympy.sympify(interp.values["r"])
+    out = []
+    for at in points:
+        x = e.xreplace({s: sympy.Integer(at[s.name]) for s in e.free_symbols}).doit()
+        out.append(complex(sympy.N(x)))
+    return out
+
+
+def grid(**axes: range | tuple[int, ...]) -> list[dict[str, int]]:
+    points: list[dict[str, int]] = [{}]
+    for name, axis in axes.items():
+        points = [{**p, name: v} for p in points for v in axis]
+    return points
+
+
+def dot(x: int, y: int, d: int = 2) -> int:
+    total = 0
+    while x and y:
+        total += (x % d) * (y % d)
+        x, y = x // d, y // d
+    return total
+
+
+def agrees(source: str, expected: Callable[..., complex], points: list[dict[str, int]]) -> None:
+    for at, got in zip(points, values(source, points), strict=True):
+        assert abs(got - expected(**at)) < 1e-9, (at, got, expected(**at))
+
+
+class TestSigns:
+    @pytest.mark.parametrize("size", ["n", "3^n", "2^n + 1", "2*n"])
+    def test_alternating_sum_over_any_range(self, size: str) -> None:
+        source = f"""var n
+|u> = sum(x in 0..{size}){{ |x>_({size}) }}
+|v> = sum(x in 0..{size}){{ (-1)^x |x>_({size}) }}
+var r = <u|v>"""
+        count = {"n": lambda n: n, "3^n": lambda n: 3**n, "2^n + 1": lambda n: 2**n + 1}
+        length = count.get(size, lambda n: 2 * n)
+        agrees(source, lambda n: length(n) % 2, grid(n=range(1, 5)))
+
+    @pytest.mark.parametrize("mask", [1, 4, 5])
+    def test_character_bit_outside_the_register(self, mask: int) -> None:
+        agrees(
+            f"var n\nvar r = sum(x in 0..2^n){{ (-1)^dot(x,{mask}) }}",
+            lambda n: sum((-1) ** dot(x, mask) for x in range(2**n)),
+            grid(n=range(5)),
+        )
+
+    def test_digit_product_over_a_range_of_no_known_base(self) -> None:
+        agrees(
+            "var d\n|p> = 1/d sum(x in 0..d){ i^dot(x,x) |0> }\nvar r = <0|p>",
+            lambda d: sum(1j ** dot(x, x) for x in range(d)) / d,
+            grid(d=range(2, 8)),
+        )
+
+    def test_symbolic_sign_keeps_both_cases(self) -> None:
+        source = """var n
+var w
+|u> = sum(x in 0..n){ |x>_n }
+|b> = sum(x in 0..n){ (-1)^(x*w) |x>_n }
+var r = <u|b>"""
+        agrees(
+            source,
+            lambda n, w: sum((-1) ** (x * w) for x in range(n)),
+            grid(n=range(1, 5), w=range(4)),
+        )
+
+    def test_fourier_sum_with_an_unbounded_parameter(self) -> None:
+        source = """var d
+var s
+gate V = |x>_d -> e^(2*pi*i*x/d) |x>_d
+|p> = 1/sqrt(d) sum(x in 0..d){ |x>_d }
+var r = <p|V^s|p>"""
+        agrees(source, lambda d, s: s % d == 0, grid(d=range(2, 5), s=range(9)))
+
+
+class TestUnclosedForms:
+    @pytest.mark.parametrize("weight", ["(x%4)^2", "dot(x,3)^2", "floor(x/2)^2", "bit(x,1)^2"])
+    def test_powers_of_functions_in_latex(self, weight: str) -> None:
+        interp = Interpreter(style="latex")
+        out = interp.execute(f"var n\n|s> = sum(x in 0..2^n){{ {weight} |x> }}\nshow(|s>)")
+        assert out.startswith("$") and "^{2}" in out

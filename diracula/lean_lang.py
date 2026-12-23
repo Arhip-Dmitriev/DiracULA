@@ -6718,7 +6718,8 @@ class Certifier:
             if s not in vs.powers and s not in vs.size_dims.values():
                 low[s] = max(k, 1)
         for n in vs.widths:
-            low[n] = self.width_floor(n) if vs.needs_width else 1 if n in vs.size_dims else 0
+            k = self.width_floor(n) if vs.needs_width else 1 if n in vs.size_dims else 0
+            low[n] = max(k, low.get(n, 0))
         key: dict[sympy.Symbol, Any] = {}
         tests: list[tuple[set[Any], Callable[[Mapping[Any, int]], bool]]] = []
         marks = {0, 1, 2, 3}

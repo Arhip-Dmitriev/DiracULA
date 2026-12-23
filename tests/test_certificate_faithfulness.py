@@ -55,6 +55,11 @@ class TestHypotheses:
         with pytest.raises(LangError, match="no values that meet the assumptions"):
             certificate(source, "p", tmp_path)
 
+    def test_a_dimension_that_is_a_width_is_positive(self, tmp_path: Path) -> None:
+        source = "var n\nvar k\n|w> = 1/sqrt(n) sum(j in 0..n){ |j>_n }\n|v> = X^k|0>"
+        _, text = certificate(source, "v", tmp_path)
+        assert "DiracULA.LWit.wit [1] " in text
+
     def test_the_witness_names_each_coefficient_atom(self, tmp_path: Path) -> None:
         source = "var n\n|v> = H^@n|0>^@n\nS^@n|v>\nH^@n|v>"
         _, text = certificate(source, "v", tmp_path)

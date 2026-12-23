@@ -849,9 +849,9 @@ class Vars:
                 if len(widths) != 1:
                     raise CertifyError("the size {}", e)
                 n = widths[0]
-                p = sympy.Poly(k, n)
-                if p.degree() != 1 or not all(x.is_Integer for x in p.all_coeffs()):
-                    raise CertifyError("the size {}", e)
+                p = k.as_poly(n)
+                if p is None or p.degree() != 1 or not all(x.is_Integer for x in p.all_coeffs()):
+                    raise CertifyError("the size {}, whose exponent is not linear in {}", e, n)
                 a, b = (int(x) for x in p.all_coeffs())
                 if a < 1:
                     raise CertifyError("the size {}", e)
@@ -2039,9 +2039,9 @@ class Vars:
             e2 = sympy.expand(2 * k)
             if len(e2.free_symbols) == 1:
                 n = next(iter(e2.free_symbols))
-                poly = sympy.Poly(e2, n)
-                cs = poly.all_coeffs()
-                if poly.degree() == 1 and all(c.is_Integer for c in cs):
+                poly = e2.as_poly(n)
+                cs = poly.all_coeffs() if poly is not None else []
+                if len(cs) == 2 and all(c.is_Integer for c in cs):
                     a, b = int(cs[0]), int(cs[1])
                     c0 = self.anchors.get((base, n), 0)
                     m = Y.rt_d(self.dmon(self.power(base, n + c0)), a)
@@ -5043,8 +5043,8 @@ class Certifier:
         if base is None or len(k.free_symbols) != 1:
             return
         (n,) = k.free_symbols
-        p = sympy.Poly(k, n)
-        if p.degree() != 1 or not all(x.is_Integer for x in p.all_coeffs()):
+        p = k.as_poly(n)
+        if p is None or p.degree() != 1 or not all(x.is_Integer for x in p.all_coeffs()):
             return
         a, b = (int(x) for x in p.all_coeffs())
         if a == 1 and b < self.vs.anchors.get((base, n), 0):

@@ -207,6 +207,14 @@ class TestComputedValues:
         assert "measure|t>" not in text
 
 
+class TestReasons:
+    @pytest.mark.parametrize("width", ["bitlen(k)", "k^2"])
+    def test_a_width_that_is_not_linear(self, width: str, tmp_path: Path) -> None:
+        source = f"var k\n|s> = sum(x in 0..2^({width})){{ |x> }}"
+        with pytest.raises(LangError, match="exponent is not linear in k"):
+            certificate(source, "s", tmp_path)
+
+
 class TestOutcomes:
     def test_an_outcome_beyond_its_register_is_refused(self, tmp_path: Path) -> None:
         with pytest.raises(LangError, match="the outcome 1 of a register of 2\\^n levels"):

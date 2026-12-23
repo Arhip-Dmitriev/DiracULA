@@ -60,6 +60,30 @@ class TestHypotheses:
         _, text = certificate(source, "v", tmp_path)
         assert "DiracULA.LWit.wit [1] " in text
 
+    @pytest.mark.parametrize(
+        "summand", ["2^n){ (-1)^x", "3^n){ e^(2*pi*i*x/3)", "3^n){ e^(4*pi*i*x/3)"]
+    )
+    def test_a_sum_of_roots_of_unity_holds_at_width_zero(
+        self, summand: str, tmp_path: Path
+    ) -> None:
+        line, text = certificate(f"var n\n|s> = sum(x in 0..{summand} |0> }}", "s", tmp_path)
+        assert "for " not in line
+        assert "1 ≤ n" not in text
+
+    def test_a_condition_on_a_width_holds_at_zero(self, tmp_path: Path) -> None:
+        source = "var n\n|p> = ifelse(n == 0, 2, 3)|0>^@n"
+        line, text = certificate(source, "p", tmp_path)
+        assert "for " not in line
+        assert "(dim_2_n, [([], 1)])" in text
+
+    def test_an_overlap_that_differs_at_width_zero(self, tmp_path: Path) -> None:
+        source = (
+            "var n\ngate U = |x>|y> -> |x>|y xor bit(x, 0)>\n|t> = |0>^@n @ |->\n"
+            "|p> = (H^@n @ I) U (H^@n @ H) (|0>^@n @ |1>)\nvar s = <t|p>"
+        )
+        line, _ = certificate(source, "s", tmp_path)
+        assert "for " not in line
+
     def test_the_witness_names_each_coefficient_atom(self, tmp_path: Path) -> None:
         source = "var n\n|v> = H^@n|0>^@n\nS^@n|v>\nH^@n|v>"
         _, text = certificate(source, "v", tmp_path)
@@ -174,6 +198,28 @@ class TestComputedValues:
         _, text = certificate(source, "y", tmp_path)
         assert "measure|s>" in text
         assert "measure|t>" not in text
+
+
+class TestOutcomes:
+    def test_an_outcome_beyond_its_register_is_refused(self, tmp_path: Path) -> None:
+        with pytest.raises(LangError, match="the outcome 1 of a register of 2\\^n levels"):
+            certificate("var n\n|a> = |1>_(2^n)\nvar m = measure|a>", "m", tmp_path)
+
+    def test_an_outcome_under_a_bound_is_a_value_of_its_register(self, tmp_path: Path) -> None:
+        source = "var n\nassume n >= 1\n|a> = |1>_(2^n)\nvar m = measure|a>"
+        _, text = certificate(source, "m", tmp_path)
+        said = statement(text, "m_outcomes")
+        assert "(1 < (2 ^ n))" in said
+        assert said.count("≥ (1 : ℤ)") == 1
+
+    def test_the_outcome_of_two_registers_joins_their_values(self, tmp_path: Path) -> None:
+        source = "var d\n|a> = sum(k in 0..d){ 1/sqrt(d) |k>_d |1> }\nvar m = measure|a>"
+        _, text = certificate(source, "m", tmp_path)
+        assert "1 < 2 ∧ " in statement(text, "m_outcomes")
+
+    def test_a_negative_outcome_is_refused(self, tmp_path: Path) -> None:
+        with pytest.raises(LangError, match="the outcome expression -2"):
+            certificate("|b> = H|0>\nvar q = 1 - 2*measure|b>", "q", tmp_path)
 
 
 class TestDefinitions:

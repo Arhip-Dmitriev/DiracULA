@@ -1833,13 +1833,17 @@ class Vars:
         return True
 
     def equal(self, a: sympy.Expr, b: sympy.Expr, rng: Mapping[Any, sympy.Expr]) -> sympy.Expr:
-        """``[a = b]`` as ``[M | a - b]`` with ``|a - b| < M``; ``[M = 1]`` as ``[M | 1]``."""
+        """``[a = b]`` as ``[M | a - b]`` with ``|a - b| < M``; ``[M = 1]`` as ``[M | 1]``,
+        ``[n = 0]`` of a width as ``[2^n | 1]``."""
         e = sympy.expand(a - b)
         if not (self.is_int(a) and self.is_int(b)):
             raise CertifyError("the condition {} = {}", a, b)
         got = self.count_equal(e, rng)
         if got is not None:
             return got
+        for w in (e, -e):
+            if w in self.widths:
+                return Divides(sympy.Integer(2) ** w, sympy.Integer(1))
         const, terms = self.split_linear(e, rng)
         if not terms:
             if const == 0:
@@ -2753,10 +2757,32 @@ def check_file(path: str) -> tuple[bool, str]:
     return not bad, "\n".join(shown) if bad else text
 
 
+def _top(v: sympy.Expr, tops: Mapping[sympy.Symbol, sympy.Expr]) -> int | None:
+    """An upper bound of ``v`` built from numbers, indices of greatest value ``tops``, sums,
+    products, floors of quotients and remainders by numbers; None for the others."""
+    if v.is_Integer:
+        return int(v) if int(v) >= 0 else None
+    if v in tops:
+        return int(tops[v]) if tops[v].is_Integer else None
+    if isinstance(v, sympy.Mod) and v.args[1].is_Integer and _top(v.args[0], tops) is not None:
+        return int(v.args[1]) - 1
+    if isinstance(v, sympy.floor):
+        num, den = sympy.fraction(sympy.together(v.args[0]))
+        top = _top(num, tops)
+        return top // int(den) if top is not None and den.is_Integer else None
+    if isinstance(v, (sympy.Add, sympy.Mul)):
+        parts = [_top(a, tops) for a in v.args]
+        if None in parts:
+            return None
+        known = cast(list[int], parts)
+        return sum(known) if isinstance(v, sympy.Add) else math.prod(known)
+    return None
+
+
 def lean_nat(e: sympy.Expr, names: Mapping[sympy.Symbol, str]) -> str:
     """A natural-number expression with floors as Lean text."""
     e = sympy.sympify(e)
-    if e.is_Integer:
+    if e.is_Integer and int(e) >= 0:
         return str(int(e))
     if isinstance(e, sympy.Symbol):
         if e not in names:
@@ -2776,8 +2802,8 @@ def lean_nat(e: sympy.Expr, names: Mapping[sympy.Symbol, str]) -> str:
     if isinstance(e, sympy.floor):
         num, den = sympy.fraction(sympy.together(e.args[0]))
         return f"({lean_nat(sympy.expand(num), names)} / {lean_nat(den, names)})"
-    if isinstance(e, sympy.Mod) and e.args[1].is_Integer:
-        return f"({lean_nat(e.args[0], names)} % {int(e.args[1])})"
+    if isinstance(e, sympy.Mod):
+        return f"({lean_nat(e.args[0], names)} % {lean_nat(e.args[1], names)})"
     raise CertifyError("the outcome expression {}", e)
 
 
@@ -4452,6 +4478,7 @@ class Certifier:
             v = self.conj_by(self.adjoint(self.on_regs(basis, lay, regs), lay), v, lay)
         red, rlay = self.partial(v, lay, regs)
         kk = len(rlay[0])
+        self.outcomes(name, raw, rlay)
         decls: list[str] = []
         parts: list[tuple[str, str, str, str]] = []
         total: list[ATm] = []
@@ -4526,6 +4553,7 @@ class Certifier:
                 pr,
             )
         )
+        parts.append(self.outcomes(name, raw, rlay))
         first = parts[0]
         return self.source(first[0], first[1], first[2], first[3], decls, parts[1:])
 
@@ -6058,6 +6086,7 @@ class Certifier:
         decls: list[str] = []
         parts: list[tuple[str, str, str, str]] = []
         total: list[ATm] = []
+        self.outcomes(name, raw, lay)
         for b_i, br in enumerate(raw.branches, 1):
             if len(br.registers) != len(lay[0]):
                 raise CertifyError("a distribution printed over the joined value of the registers")
@@ -6134,6 +6163,7 @@ class Certifier:
                 pr,
             )
         )
+        parts.append(self.outcomes(name, raw, lay))
         if mapped is not None:
             if self.gathers(raw, mapped):
                 ds, ps = self.gathered(name, raw, mapped)
@@ -6183,6 +6213,112 @@ class Certifier:
             [d],
             [],
         )
+
+    def outcomes(self, name: str, raw: Any, lay: Layout) -> tuple[str, str, str, str]:
+        """The theorem that every register of every outcome holds one of its levels, and that
+        the outcome of several registers joins their values."""
+        sizes = [d**w for w, d in zip(*lay, strict=True)]
+        base = self.size_names()
+        claims, proofs = [], []
+        for br in raw.branches:
+            if len(br.registers) != len(sizes):
+                raise CertifyError("a distribution printed over the joined value of the registers")
+            names = {**base, **{b.symbol: f"k{j}" for j, b in enumerate(br.free)}}
+            whole: sympy.Expr = sympy.S.Zero
+            facts, terms = [], []
+            for v, size in zip(br.registers, sizes, strict=True):
+                v = sympy.sympify(v)
+                proof = self.below(v, size, br.free)
+                if proof is None:
+                    raise CertifyError("the outcome {} of a register of {} levels", v, size)
+                facts.append(f"{lean_nat(v, names)} < {lean_nat(size, names)}")
+                terms.append(proof)
+                whole = whole * size + v
+            if len(sizes) > 1:
+                if sympy.expand(whole - br.value) != 0:
+                    raise CertifyError("the outcome {} of several registers", br.value)
+                facts.append(f"{lean_nat(br.value, names)} = {lean_nat(whole, names)}")
+                terms.append("by first | omega | ring")
+            binders = "".join(
+                f"∀ k{j} : ℕ, k{j} < {lean_nat(b.hi + 1, names)} → " for j, b in enumerate(br.free)
+            )
+            claims.append(f"({binders}{' ∧ '.join(facts)})")
+            body = terms[0] if len(terms) == 1 else f"⟨{', '.join(terms)}⟩"
+            intro = " ".join(f"k{j} hk{j}" for j in range(len(br.free)))
+            proofs.append(f"fun {intro} => {body}" if intro else body)
+        stmt = " ∧ ".join(claims)
+        done = proofs[0] if len(proofs) == 1 else f"⟨{', '.join(f'({p})' for p in proofs)}⟩"
+        if self.assumptions:
+            props = " → ".join(f"({self.lean_prop(a)})" for a in self.assumptions)
+            under = " ".join(f"h_a{i}" for i in range(len(self.assumptions)))
+            stmt, done = f"∀ ν : ℕ → ℤ, {props} → {stmt}", f"fun ν {under} => {done}"
+        return (
+            "every outcome is a value its registers hold",
+            f"{self.script}_{_clean(name)}_outcomes",
+            stmt,
+            done,
+        )
+
+    def positive(self, size: sympy.Expr) -> str | None:
+        """A proof of ``0 < size`` for a number or a power of a number or a dimension."""
+        b, e = size.as_base_exp()
+        if size.is_Integer:
+            return "by norm_num"
+        if not (b.is_Integer or b in self.vs.dsyms):
+            return None
+        at = "by norm_num" if b.is_Integer else f"hρ.dpos {self.vs.dsyms.index(b)}"
+        return at if e == 1 else f"Nat.pow_pos ({at})"
+
+    def below(self, v: sympy.Expr, size: sympy.Expr, free: Sequence[Any]) -> str | None:
+        """A proof of ``v < size`` from the ranges ``hk j`` of the indices ``free`` and the
+        assumptions; None when no case fits."""
+        tops = {b.symbol: b.hi for b in free}
+        at = {b.symbol: f"hk{j}" for j, b in enumerate(free)}
+        b, e = size.as_base_exp()
+        pos = self.positive(size)
+        if v in tops and sympy.expand(tops[v] + 1 - size) == 0:
+            return at[v]
+        if size.is_Integer:
+            top = _top(v, tops)
+            return "by omega" if top is not None and top < int(size) else None
+        if pos is None:
+            return None
+        if v == 0:
+            return pos
+        if isinstance(v, sympy.Mod) and sympy.expand(v.args[1] - size) == 0:
+            return f"Nat.mod_lt _ ({pos})"
+        if v.is_Integer and int(v) > 0:
+            c, low = int(v), 1 if e == 1 else self.width_low(e) if e.is_Symbol else None
+            if e.is_Integer:
+                low = int(e)
+            if low is None or low < 1:
+                return None
+            if b.is_Integer:
+                if int(b) ** low <= c:
+                    return None
+                return (
+                    f"lt_of_lt_of_le (by norm_num : {c} < {b} ^ {low}) "
+                    "(Nat.pow_le_pow_right (by norm_num) (by omega))"
+                )
+            if self.vs.dim_low(b) <= c:
+                self.vs.needs[b] = max(self.vs.needs.get(b, 0), c + 1)
+            if e == 1:
+                return "by omega"
+            k = self.vs.dsyms.index(b)
+            return f"lt_of_lt_of_le (by omega : {c} < V.ρ.dv {k}) (Nat.le_self_pow (by omega) _)"
+        power = v.is_Pow and v.base == b and b.is_Integer and v.exp in tops
+        if power and sympy.expand(tops[v.exp] + 1 - e) == 0:
+            return f"Nat.pow_lt_pow_right (by norm_num) {at[v.exp]}"
+        whole = v.args[0] if isinstance(v, sympy.floor) else v
+        num, den = sympy.fraction(sympy.together(whole))
+        for x, top in tops.items():
+            if sympy.expand(num - size * x) == 0 and sympy.expand(den - top - 1) == 0:
+                levels = lean_nat(size, self.size_names())
+                return (
+                    "Nat.div_lt_of_lt_mul (lt_of_lt_of_eq "
+                    f"((Nat.mul_lt_mul_left ({pos} : 0 < {levels})).2 {at[x]}) (Nat.mul_comm _ _))"
+                )
+        return None
 
     def gathers(self, raw: Any, mapped: Any) -> bool:
         """Whether printed values without a free index collect outcomes of several branches or
@@ -6525,15 +6661,19 @@ class Certifier:
         target = mapped.branches[0].value
         claims = []
         for br in raw.branches:
-            names = {b.symbol: f"k{j}_{b.symbol.name.strip('_')}" for j, b in enumerate(br.free)}
+            names = {
+                **self.size_names(),
+                **{b.symbol: f"k{j}_{b.symbol.name.strip('_')}" for j, b in enumerate(br.free)},
+            }
             image = self.outcome_fn(br.value)
             binders = "".join(
-                f"∀ {names[b.symbol]} : ℕ, {names[b.symbol]} < {b.hi + 1} → " for b in br.free
+                f"∀ {names[b.symbol]} : ℕ, {names[b.symbol]} < {lean_nat(b.hi + 1, names)} → "
+                for b in br.free
             )
             claims.append(f"{binders}{lean_nat(image, names)} = {lean_nat(target, names)}")
         stmt = " ∧ ".join(f"({c})" for c in claims)
         return (
-            f"every outcome of the measurement maps to {target}",
+            f"every outcome of the measurement maps to {shown([target])[0]}",
             f"{self.script}_{_clean(name)}_values",
             stmt,
             "by omega" if len(claims) == 1 else "⟨" + ", ".join("by omega" for _ in claims) + "⟩",
@@ -6592,9 +6732,11 @@ class Certifier:
             return stmt, proof
         props = [self.lean_prop(a) for a in self.assumptions]
         proof = proof.replace("⟪ASM⟫", " ".join(f"h_a{i}" for i in range(len(props))))
+        hyp = " → ".join(f"({p})" for p in props)
+        under = " ".join(f"h_a{i}" for i in range(len(props)))
+        if stmt.startswith(f"∀ ν : ℕ → ℤ, {hyp} → "):
+            return stmt, proof
         if stmt.startswith("∀ ν : ℕ → ℤ, "):
-            hyp = " → ".join(f"({p})" for p in props)
-            under = " ".join(f"h_a{i}" for i in range(len(props)))
             return (
                 f"∀ ν : ℕ → ℤ, {hyp} → {stmt[len('∀ ν : ℕ → ℤ, ') :]}",
                 f"fun ν {under} => ({proof}) ν",
@@ -6605,8 +6747,6 @@ class Certifier:
         else:
             lhs, rhs = stmt.split(" = ", 1)
             body = f"{lhs} ν = {rhs} ν"
-        hyp = " → ".join(f"({p})" for p in props)
-        under = " ".join(f"h_a{i}" for i in range(len(props)))
         return (f"∀ ν : ℕ → ℤ, {hyp} → {body}", f"fun ν {under} => congrFun ({proof}) ν")
 
     def bounds_needed(self, used: Sequence[sympy.Expr]) -> list[str]:

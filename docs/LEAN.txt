@@ -102,7 +102,11 @@ measured distribution is proved as one theorem per branch (the branch's probabil
 |<value|psi>|^2), one that the probabilities sum to 1, one that <psi|psi> = 1 and, for a
 function of the outcomes or an expression of measured values, one that every outcome maps
 to a printed value of its probability and that the printed values are distinct, over ℕ for
-integer values and over ℚ for rational ones. The density matrix a measurement leaves is
+integer values and over ℚ for rational ones. A further theorem, SCRIPT_NAME_outcomes, states that
+every printed outcome is less than the number of levels of its register and that the outcome of
+several registers joins their values. An outcome not shown to be a value of its register, such as
+1 on a register of 2^n levels without an assumption that gives 1 ≤ n, is not certified. The
+density matrix a measurement leaves is
 proved in its vectorised form, [o = o'] psi(o) conj(psi(o')).
 
 normalise(s), shown or inside a larger expression, is proved as
@@ -161,7 +165,9 @@ Prog has the constructors
 A gate |x>... -> body becomes the kernel of its body: the output kets as deltas on the output
 registers, the input registers read as the pattern variables. U^@n on a register of n
 qudits, for a one-qudit kernel c ω_d^(α x y), is the digit-wise kernel c^n ω_d^(α ddot(x, y)).
-A ket value reduced modulo its register's levels is read as a delta modulo those levels.
+A ket value v on a register of D levels, in the program and in the printed value, is read as the
+delta [D ∣ o - v]: |v> is the basis state of the remainder of v modulo D. On n = 0 qubits every
+|v> is |0>.
 A matrix M on registers of L_r levels is the kernel sum_{i,j} M_ij prod_r [o_r = i_r]
 prod_r [x_r = j_r], i_r and j_r the digits of the row i and the column j, the first register
 most significant; without a pattern its output is one register joining those it is applied to.
@@ -261,9 +267,10 @@ p < c + 1. With e = a - b for an equation and e = b - a for a < b:
   a == b               [M | e] for a dimension monomial M > |e|, the common range where it is
                        large enough. An index compared with a constant c, x == c, is
                        [m | x - c] under the hypothesis c < m.
-                       [M = 1] of a size is [M | 1]. Digit sums of n base-d digits, and n
-                       itself as the sum of n ones, are compared as [d^n | e] where e is at
-                       most d - 1 in size at each digit, so that |e| ≤ n (d - 1) < d^n.
+                       [M = 1] of a size is [M | 1], and [n = 0] of a width [2^n | 1].
+                       Digit sums of n base-d digits, and n itself as the sum of n ones, are
+                       compared as [d^n | e] where e is at most d - 1 in size at each digit, so
+                       that |e| ≤ n (d - 1) < d^n.
   a < b                sum_{k<K} [M | e - 1 - k], K ≥ e and M > |e - 1 - k|; for an index x
                        of range m, x < K is sum_{k<K} [m | x - k], K ≤ m, and x < m - c is
                        1 - sum_{k<c} [m | x + 1 + k].
@@ -345,10 +352,11 @@ constant expressions. The normaliser removes one bound variable per move:
         sum_k omega_D^(k A + B) = D [D | A] omega_D^B;
   - a variable read only through one delta of its range, counted by gcd(a, D).
 
-Canonicalisation substitutes each delta's pivot, merges roots of unity, those of two constant orders into one of their least common
-multiple, moves the constant term
-of a root of unity of constant order into the coefficient, writes each constant radical as a
-square times distinct primes, evaluates constants and sorts factors.
+Canonicalisation substitutes each delta's pivot, merges roots of unity, those of two constant
+orders into one of their least common multiple, moves the constant term of a root of unity of
+constant order into the coefficient, writes each constant radical as a square times distinct
+primes, evaluates constants and sorts factors. In a term with a delta [D ∣ 1] or [D ∣ -1], every
+dimension symbol that divides D is read as 1 in the coefficient.
 
 6.2 Moves for integer atoms
 
@@ -392,6 +400,9 @@ Besides these moves, the normaliser
   - reads a delta [N ∣ u R - v R] as [d ∣ u - v] for the repunit R = (N - 1)/(d - 1) of
     N = d^m, d dividing N, and atoms u, v reduced modulo d (repDel): R ≡ 1 mod d;
   - sums a variable of one value as its value 0 (elimOne);
+  - sums a variable x below N = p^n, p a constant, read only through roots of unity of order p,
+    linearly with a constant coefficient a: Σ_{x<p^n} ω_p^(a x) = p^n for p ∣ a, else [p^n = 1],
+    for every n (elimLinC);
   - under a delta [M ∣ s x + b], s = ±1, reads x as -s b in the arguments of the atoms of a
     power z^E that read x only through arguments reduced modulo a divisor of M (apsPin), so
     that x can then be eliminated;

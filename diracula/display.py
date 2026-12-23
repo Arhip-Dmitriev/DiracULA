@@ -35,6 +35,7 @@ from dataclasses import dataclass, field
 
 import sympy  # type: ignore[import-untyped]  # sympy ships no py.typed marker
 from sympy.printing.latex import LatexPrinter  # type: ignore[import-untyped]
+from sympy.printing.precedence import PRECEDENCE  # type: ignore[import-untyped]
 from sympy.printing.str import StrPrinter  # type: ignore[import-untyped]
 
 from diracula import pathsum as P
@@ -156,7 +157,8 @@ def source_text(source: str, style: str) -> str:
         for a, b in _UNICODE_SOURCE:
             text = text.replace(a, b)
         return text
-    text = re.sub(r"\|([^|<>]*)>", r"|\1\\rangle ", source)
+    text = re.sub(r"\^@\s*(?:\(([^()]*)\)|(\w+))", r"^{@\1\2}", source)
+    text = re.sub(r"\|([^|<>]*)>", r"|\1\\rangle ", text)
     text = re.sub(r"<([^\s|<>=][^|<>]*)\|", r"\\langle \1|", text)
     for a, b in _LATEX_SOURCE:
         text = text.replace(a, b)
@@ -204,6 +206,11 @@ def _slice(show: Callable[[sympy.Basic], str], args: tuple[sympy.Basic, ...], na
     return f"{z}[{lo}:]" if P.same(args[2], args[3]) else f"{z}[{lo}:{hi}]"
 
 
+_INPUT_NAMES = {"Abs": "abs", "ceiling": "ceil"}
+_REMAINDERS = (sympy.Mod, P.powmod)
+_INFIX = (*_REMAINDERS, P.bitdot, P.ddot)
+
+
 class _Text(StrPrinter):  # type: ignore[misc]
     """ASCII (``uni=False``) or Unicode expression text."""
 
@@ -215,9 +222,15 @@ class _Text(StrPrinter):  # type: ignore[misc]
         text = str(self._print(e))
         if e.is_Symbol or (e.is_Integer and e >= 0) or e in (sympy.pi, sympy.E, sympy.I):
             return text
-        if isinstance(e, sympy.Function) and not isinstance(e, P.xor):
+        if isinstance(e, sympy.Function) and not isinstance(e, _INFIX if self.uni else _REMAINDERS):
             return text
         return f"({text})"
+
+    def parenthesize(self, item: sympy.Basic, level: int, strict: bool = False) -> str:
+        """The factor or term ``item``, a remainder in parentheses under a product."""
+        if isinstance(item, _REMAINDERS) and level >= PRECEDENCE["Mul"]:
+            return f"({self._print(item)})"
+        return str(super().parenthesize(item, level, strict))
 
     def _print_ImaginaryUnit(self, e: sympy.Basic) -> str:
         return "i"
@@ -275,6 +288,10 @@ class _Text(StrPrinter):  # type: ignore[misc]
         return f"{self._paren(b)}^{exp_text}"
 
     def _print_Mul(self, e: sympy.Mul) -> str:
+        if isinstance(-e, _REMAINDERS):
+            return f"-({self._print(-e)})"
+        if e.args[0].is_negative and any(isinstance(a, _REMAINDERS) for a in e.args):
+            return f"-{self._print(-e)}"
         text = str(super()._print_Mul(e))
         return text.replace("*", "·") if self.uni else text
 
@@ -288,6 +305,12 @@ class _Text(StrPrinter):  # type: ignore[misc]
 
     def _print_conjugate(self, e: sympy.conjugate) -> str:
         return f"conj({self._print(e.args[0])})"
+
+    def _print_Max(self, e: sympy.Max) -> str:
+        return f"max({', '.join(sorted(self._print(a) for a in e.args))})"
+
+    def _print_Min(self, e: sympy.Min) -> str:
+        return f"min({', '.join(sorted(self._print(a) for a in e.args))})"
 
     def _print_Sum(self, e: sympy.Sum) -> str:
         used = {self._print(x) for x in e.free_symbols}
@@ -347,12 +370,17 @@ class _Text(StrPrinter):  # type: ignore[misc]
         if name == "dsum":
             return f"dsum({self._print(args[0])})"
         if name in ("bitdot", "ddot"):
-            return f"{self._paren(args[0])}{'⊙' if self.uni else '.'}{self._paren(args[1])}"
+            if self.uni:
+                return f"{self._paren(args[0])}⊙{self._paren(args[1])}"
+            shown = args[:2] if args[2:] in ((), (P.TWO,)) else args
+            return f"dot({', '.join(self._print(a) for a in shown)})"
         if name == "dshift":
             op = "⊞" if self.uni else "++"
             return f"({self._print(args[0])} {op} {self._print(args[1])})"
         if name == "powmod":
             return str(self._print(sympy.Mod(sympy.Pow(args[0], args[1], evaluate=False), args[2])))
+        if name in _INPUT_NAMES:
+            return f"{_INPUT_NAMES[name]}({', '.join(self._print(a) for a in args)})"
         return str(super()._print_Function(e))
 
 
@@ -367,24 +395,44 @@ class _Latex(LatexPrinter):  # type: ignore[misc]
 
     _print_Dummy = _print_Symbol
 
+    def _needs_mul_brackets(
+        self, expr: sympy.Basic, first: bool = False, last: bool = False
+    ) -> bool:
+        return isinstance(expr, _REMAINDERS) or bool(super()._needs_mul_brackets(expr, first, last))
+
+    def _print_Mul(self, e: sympy.Mul) -> str:
+        if isinstance(-e, _REMAINDERS):
+            return f"- ({self._print(-e)})"
+        return str(super()._print_Mul(e))
+
+    @staticmethod
+    def _raised(text: str, exp: str | None) -> str:
+        """``text``, in parentheses under the exponent ``exp``."""
+        return text if exp is None else f"({text})^{{{exp}}}"
+
     def _print_Mod(self, e: sympy.Mod, exp: str | None = None) -> str:
         a, m = e.args
-        return rf"{self._print(a)}\ \mathrm{{mod}}\ {self._print(m)}"
+        return self._raised(rf"{self._print(a)}\ \mathrm{{mod}}\ {self._print(m)}", exp)
 
     def _print_exp(self, e: sympy.exp, exp: str | None = None) -> str:
         arg = e.args[0]
         c = sympy.factor_terms(P.expand(arg / (2 * sympy.pi * sympy.I)))
         if c.has(sympy.I) or c.has(sympy.pi):
-            return str(super()._print_exp(e, exp))
+            return self._raised(rf"e^{{{self._print(arg)}}}", exp)
         sign, c = ("-", -c) if c.could_extract_minus_sign() else ("", c)
         inline = _Latex({"fold_short_frac": True, "imaginary_unit": "i"})
         body = "" if c == 1 else r"\," + inline.doprint(c)
-        return rf"e^{{{sign}2\pi i{body}}}"
+        return self._raised(rf"e^{{{sign}2\pi i{body}}}", exp)
 
     def _print_KroneckerDelta(self, e: sympy.KroneckerDelta, exp: str | None = None) -> str:
-        return rf"[{self._print(e.args[0])} = {self._print(e.args[1])}]"
+        return self._raised(rf"[{self._print(e.args[0])} = {self._print(e.args[1])}]", exp)
 
     def _print_Function(self, e: sympy.Function, exp: str | None = None) -> str:
+        text = self._own_function(e)
+        return str(super()._print_Function(e, exp)) if text is None else self._raised(text, exp)
+
+    def _own_function(self, e: sympy.Function) -> str | None:
+        """The text of a function of the language, None for a sympy function."""
         name = type(e).__name__
         args = e.args
         if name == "xor":
@@ -408,7 +456,7 @@ class _Latex(LatexPrinter):  # type: ignore[misc]
         if _user(e):
             inner = ", ".join(self._print(a) for a in args)
             return f"{name}({inner})"
-        return str(super()._print_Function(e, exp))
+        return None
 
     def doprint(self, expr: sympy.Basic) -> str:
         return str(super().doprint(expr)).replace(r"\left", "").replace(r"\right", "")

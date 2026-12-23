@@ -156,6 +156,24 @@ dimension d_r (the levels of each qudit, 2 unless stated). Its value is an integ
 0 .. d_r^(w_r) - 1, read as w_r base-d_r digits, most significant first. Widths, dimensions
 and values may all be symbols. |0>^@n is one register of width n.
 
+The width of a register whose ket |x> holds a summation index over 0..N, without a dimension, is
+the number of qubits that hold N values: n for N = 2^n, 3 for N = 6. For a symbolic N it must be a
+provable integer, and the range must start at 0:
+
+    sum(x in 0..2^(n/2)){ |x> }    error, unless assume n % 2 == 0
+    sum(x in 0..n){ |x>_n }        one qudit of n levels
+
+A ket |j> over a range that depends on another sum needs a dimension |j>_d that holds it when a
+bound of the range is a symbol.
+
+A width n may be 0, a register of one level. A closed form that differs there holds the condition
+as a factor or a term: [1 = 2^n] is 1 at n = 0 and 0 at every other n.
+
+    sum(x in 0..2^n){ (-1)^x |0> }   is [1 = 2^n] |0>
+    <0|^@n |1>^@n                    is [0 = 2^n - 1]
+
+After assume n >= 1 both are 0 (section 14.1).
+
 4.3 Symbolic and concrete values
 
 A value is symbolic exactly when its inputs are. Operations on concrete values produce
@@ -601,7 +619,8 @@ forces that style for this statement; otherwise every style selected for the ses
 printed (SHELL.txt, section 3.3). Values are shown in closed form with defined variables folded
 back in: under var q = 2^n, a factor 2^(-n/2) is shown as 1/sqrt(q). An operator built from
 gates is shown as the image of a basis ket of symbolic value: show(H X H) prints
-H X H = |x> -> (-1)^x |x>.
+H X H = |x> -> (-1)^x |x>. The ascii style prints the input syntax, the digit product x⊙y of the
+unicode style as dot(x, y).
 
 12.3 print
 
@@ -626,8 +645,8 @@ A bare expression prints nothing unless verbose mode is on, in which case it is 
     if CONDITION { STATEMENTS } [else { STATEMENTS }]
 
 The range of a for loop follows section 10.1. Over a concrete range the body runs once per
-value. Over a symbolic range the body may contain only state updates, |s> = EXPRESSION; the
-updates are composed in order, evaluated once with the loop variable symbolic, and folded over
+value. Over a symbolic range the body may contain only state updates, |s> = EXPRESSION or an
+operator applied in place, U|s>; the updates are composed in order, evaluated once with the loop variable symbolic, and folded over
 the whole range, so the result is again a closed form. Any other statement in such a loop is an
 error, and so is a loop whose composed step has no closed form over the range.
 
@@ -642,12 +661,14 @@ of these forms, for the loop variable j and an integer stride k:
   y -> y xor bit(y, j)*2^(j+k)
                         a bit ladder, k of either sign and j ascending or, written n-1-j,
                         descending; the result is a floor, a shift or xorladder (section 16.1);
+  y -> y xor c*bit(y, j)*2^(j+k)
+                        the same ladder under a control, c a bit of another register;
   y -> y xor bit(x, j)*2^m
                         bits of another register, copied in place or summed into the fixed bit m
                         as a parity.
 
 The following are refused: bits taken in reversed order; two ladders in one register; a ladder
-under a control; a bit not known to lie inside its register; a phase that depends on a register
+under a control written with ifelse; a bit not known to lie inside its register; a phase that depends on a register
 the loop changes; xor and multiplication on the same register, in either order and also when the
 multiplication is guarded; and a step that maps a basis state to a superposition. A range that may
 have a negative length, such as 1..n for a width n, is refused with a request to bound its symbols
@@ -848,6 +869,11 @@ the next line; the diracula command then exits with status 1. Typical messages:
     error: assertion failed: x == 2
     error: cannot run the loop symbolically: the loop phase depends on a register the loop
            changes
+    error: a loop over the symbolic range 0..=n - 1 may only update states (|s> = ... or
+           U|s>)
+    error: cannot infer a register width from the range 0..2^(n/2) - 1: n/2 may not be an
+           integer
+    error: assumption contradicts the ones before it: x == 3
     error: |b> has no value: the for block that updates it failed; assign it again
 
 The interpreter raises LangSyntaxError for text that does not parse, LangTypeError for a value

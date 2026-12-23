@@ -211,8 +211,29 @@ _REMAINDERS = (sympy.Mod, P.powmod)
 _INFIX = (*_REMAINDERS, P.bitdot, P.ddot)
 
 
+def _solved(
+    e: sympy.KroneckerDelta, dims: frozenset[sympy.Symbol]
+) -> tuple[sympy.Expr, sympy.Expr]:
+    """The sides of a delta; ``(s, v)`` for ``[p^(k s + c) = 1]`` with p at least 2 and
+    ``v = -c/k`` a natural number, with ``dims`` read as register dimensions."""
+    a, b = e.args
+    free, rest = P.expand(sympy.fraction(sympy.together(a - b))[0]).as_coeff_Add()
+    size = sympy.powsimp(-rest / free) if free else None
+    if size is None or not (size.is_Pow and size.exp.is_integer and size.exp.free_symbols):
+        return a, b
+    with P.dimensional(tuple(dims)):
+        least = P.lower(size.base)
+    c, w = P.expand(size.exp).as_coeff_Add()
+    k, s = w.as_coeff_Mul()
+    if least is None or least < 2 or not s.is_Symbol or not (c / k).is_integer or c / k > 0:
+        return a, b
+    return s, -c / k
+
+
 class _Text(StrPrinter):  # type: ignore[misc]
     """ASCII (``uni=False``) or Unicode expression text."""
+
+    dims: frozenset[sympy.Symbol] = frozenset()
 
     def __init__(self, uni: bool) -> None:
         super().__init__()
@@ -301,7 +322,8 @@ class _Text(StrPrinter):  # type: ignore[misc]
         return f"{left} {'mod' if self.uni else '%'} {self._paren(m)}"
 
     def _print_KroneckerDelta(self, e: sympy.KroneckerDelta) -> str:
-        return f"[{self._print(e.args[0])} = {self._print(e.args[1])}]"
+        a, b = _solved(e, self.dims)
+        return f"[{self._print(a)} = {self._print(b)}]"
 
     def _print_conjugate(self, e: sympy.conjugate) -> str:
         return f"conj({self._print(e.args[0])})"
@@ -389,6 +411,8 @@ class _Text(StrPrinter):  # type: ignore[misc]
 class _Latex(LatexPrinter):  # type: ignore[misc]
     """Matplotlib-mathtext expression text."""
 
+    dims: frozenset[sympy.Symbol] = frozenset()
+
     def __init__(self, settings: dict[str, object] | None = None) -> None:
         super().__init__(settings or {"imaginary_unit": "i"})
 
@@ -427,7 +451,8 @@ class _Latex(LatexPrinter):  # type: ignore[misc]
         return self._raised(rf"e^{{{sign}2\pi i{body}}}", exp)
 
     def _print_KroneckerDelta(self, e: sympy.KroneckerDelta, exp: str | None = None) -> str:
-        return self._raised(rf"[{self._print(e.args[0])} = {self._print(e.args[1])}]", exp)
+        a, b = _solved(e, self.dims)
+        return self._raised(rf"[{self._print(a)} = {self._print(b)}]", exp)
 
     def _print_Function(self, e: sympy.Function, exp: str | None = None) -> str:
         text = self._own_function(e)
@@ -497,6 +522,7 @@ class Context:
     taken: frozenset[str] = frozenset()
     assumptions: tuple[sympy.Basic, ...] = ()
     order: dict[sympy.Symbol, int] = field(default_factory=dict)
+    dims: frozenset[sympy.Symbol] = frozenset()
 
 
 class Renderer:
@@ -508,6 +534,7 @@ class Renderer:
         self.style = "plot" if style == "latex" else style
         self.ctx = context or Context()
         self._text = _Latex() if self.style == "plot" else _Text(style == "unicode")
+        self._text.dims = self.ctx.dims
         self.seen_symbols: list[sympy.Symbol] = []
         self.seen_funcs: list[type] = []
 

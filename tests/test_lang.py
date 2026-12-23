@@ -586,7 +586,7 @@ class TestControlFlow:
             "|q> = (Fd^@n @ I) U_c (F^@n @ Fd) |p>\n|r> = (Fd^@n @ I) U_b (F^@n @ Fd) |p>\n"
             "show(<t|q>, <t|r>)"
         )
-        assert run(source)[1] == "<t|q> = e^(2*pi*i*c/d)\n<t|r> = [1 = d^n]"
+        assert run(source)[1] == "<t|q> = e^(2*pi*i*c/d)\n<t|r> = [n = 0]"
 
     def test_bit_dot(self) -> None:
         source = (

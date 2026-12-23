@@ -1251,6 +1251,7 @@ class Interpreter:
         self.args = tuple(args)
         self.assumptions: list[sympy.Basic] = []
         self.registers: dict[sympy.Symbol, tuple[sympy.Expr, sympy.Expr]] = {}
+        self.dims: set[sympy.Symbol] = set()
         self.values: _Table = _Table()
         self.sugar: list[tuple[str, sympy.Expr]] = []
         self.funcs: _Table = _Table()
@@ -2762,7 +2763,8 @@ class Interpreter:
         )
         taken = frozenset(self.values) | frozenset(self.states) | frozenset(self.funcs)
         order = {sympy.Symbol(n): k for k, (n, _) in enumerate(self.sugar)}
-        return D.Context(sugar, taken | frozenset(self.ops), tuple(self.assumptions), order)
+        named = taken | frozenset(self.ops)
+        return D.Context(sugar, named, tuple(self.assumptions), order, frozenset(self.dims))
 
     def _dim(self, text: str | None, ctx: Ctx) -> sympy.Expr | None:
         """The dimension named by a ``_dim`` suffix, or None without one."""
@@ -2776,6 +2778,8 @@ class Interpreter:
             d = sympy.Integer(text) if text.isdigit() else self._name(text, ctx)
         if not isinstance(d, sympy.Basic) or d.is_integer is False or (d.is_Integer and d < 2):
             raise LangTypeError(f"_{text} must name an integer dimension of at least 2")
+        if d.is_Symbol:
+            self.dims.add(d)
         return d
 
     def _check_dim(self, name: str, dim: sympy.Expr | None) -> None:

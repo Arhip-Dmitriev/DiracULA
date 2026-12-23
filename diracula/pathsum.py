@@ -755,6 +755,11 @@ def _lower(e: Expr) -> Expr | None:
     return None
 
 
+def lower(e: Expr) -> Expr | None:
+    """:func:`_lower` of an expanded ``e``."""
+    return _lower(expand(e))
+
+
 def _zero_part(c: Expr) -> Expr:
     """The factors of the numerator of ``c`` not proved nonzero over the running scopes; 1 when
     ``c`` is nonzero wherever it is defined."""
@@ -4301,6 +4306,9 @@ def _delta_zero(v: Expr) -> Expr:
     leaves = _xor_leaves(v)
     if len(leaves) == 2:
         return sympy.KroneckerDelta(*leaves)
+    c, size = v.as_coeff_Add()
+    if abs(c) == 1 and (-c * size).is_Pow:
+        return sympy.KroneckerDelta(-c * size, 1)
     if isinstance(v, sympy.Mod) and v.args[0] == 1 and v.args[1].is_nonnegative:
         return sympy.KroneckerDelta(v.args[1], 1)
     if len(leaves) > 2:

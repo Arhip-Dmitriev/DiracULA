@@ -455,3 +455,26 @@ class TestRefusals:
     def test_ill_typed_programs_are_language_errors(self, source: str) -> None:
         with pytest.raises(LangError):
             Interpreter().execute(source)
+
+
+class TestSizeOfOne:
+    @pytest.mark.parametrize(
+        ("source", "shown"),
+        [
+            ("var n\nvar r = <0|^@n |1>^@n", "n = 0"),
+            ("var n\nvar r = <0|^@(2*n) |1>^@(2*n)", "n = 0"),
+            ("var n\nassume n >= 1\nvar r = <0|^@(n-1) |1>^@(n-1)", "n = 1"),
+            ("var n, d\nvar r = <0|_d^@n |1>_d^@n", "n = 0"),
+            ("var n, d\nassume d >= 1\nvar r = <0|_d^@n |1>_d^@n", "0 = (d^n - 1)/(d - 1)"),
+            ("var n, d\nvar r = ifelse(d^n == 1, 1, 0)", "1 = d^n"),
+        ],
+    )
+    def test_the_width_is_shown(self, source: str, shown: str) -> None:
+        assert Interpreter(style="ascii").execute(f"{source}\nshow(r)") == f"r = [{shown}]"
+
+    def test_equal_forms_agree(self) -> None:
+        interp = Interpreter()
+        interp.execute(
+            "var n\nvar r = <0|^@n |1>^@n\n|a> = sum(x in 0..2^n){ (-1)^x |0> }\nvar s = <0|a>"
+        )
+        assert interp.values["r"] == interp.values["s"]

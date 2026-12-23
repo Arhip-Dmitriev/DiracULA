@@ -45,10 +45,12 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from fractions import Fraction
-from typing import Any, TypeAlias
+from typing import Any, TypeAlias, cast
 
 import numpy as np
 import sympy  # type: ignore[import-untyped]  # sympy ships no py.typed marker
+
+from diracula import circular
 
 Expr: TypeAlias = sympy.Expr
 GateFn: TypeAlias = Callable[[tuple[Expr, ...], tuple[Expr, ...], tuple[Expr, ...]], "State"]
@@ -112,6 +114,10 @@ class xor(_IntFunction):
                     kept.append(leaf)
             if len(kept) < len(leaves):
                 return _xor_of(kept)
+        if isinstance(a, (xorladder, xor)) or isinstance(b, (xorladder, xor)):
+            cleared = _clear_ladder(_xor_leaves(a) + _xor_leaves(b), None)
+            if cleared is not None:
+                return cleared
         for c, v in ((a, b), (b, a)):
             top = expand(c + 1)
             if top.is_Pow and top.base == 2 and expand(c - v).is_nonnegative:
@@ -273,6 +279,29 @@ class bit(_IntFunction):
         return sympy.S.Zero if x == 0 else None
 
 
+class xorladder(_IntFunction):
+    """``xorladder(v, k, lo, hi)``: v with each bit t of ``lo..hi-1`` replaced by the parity of its
+    bits t, t - k, t - 2k, ... in ``lo..hi-1``, for a nonzero integer k."""
+
+    nargs = 4
+
+    @classmethod
+    def eval(cls, v: Expr, k: Expr, lo: Expr, hi: Expr) -> Expr | None:
+        if v == 0 or expand(hi - lo - sympy.Abs(k)).is_nonpositive:
+            return v
+        if _ints(v, k, lo, hi) and k != 0 and lo >= 0:
+            out, step = int(v), int(k)
+            order = (
+                range(int(lo) + step, int(hi))
+                if step > 0
+                else range(int(hi) - 1 + step, int(lo) - 1, -1)
+            )
+            for t in order:
+                out ^= (out >> (t - step) & 1) << t
+            return sympy.Integer(out)
+        return _undo_ladder(v, k, lo, hi, None) if isinstance(v, xor) else None
+
+
 class powmod(_IntFunction):
     """``powmod(b, e, m)``: ``b**e % m`` by modular exponentiation."""
 
@@ -381,6 +410,9 @@ _IMPLS: dict[str, object] = {
     ),
     "powmod": np.frompyfunc(lambda b, e, m: pow(int(b), int(e), int(m)), 3, 1),
     "bit": lambda x, j: (_obj(x) >> j) & 1,
+    "xorladder": np.frompyfunc(
+        lambda v, k, lo, hi: int(xorladder(*(sympy.Integer(int(x)) for x in (v, k, lo, hi)))), 4, 1
+    ),
     "kdelta": lambda a, b: np.equal(_obj(a), _obj(b)).astype(np.int64),
 }
 
@@ -405,6 +437,7 @@ _SCALAR: dict[str, object] = {
     "dshift": _scalar_of(dshift),
     "powmod": lambda b, e, m: pow(int(b), int(e), int(m)),
     "bit": lambda x, j: (int(x) >> int(j)) & 1,
+    "xorladder": _scalar_of(xorladder),
 }
 
 
@@ -617,6 +650,61 @@ def _apart(a: Expr, b: Expr) -> bool:
             _APART.clear()
         _APART[key] = bool(diff.is_positive or diff.is_negative)
     return _APART[key]
+
+
+_LEVELS: ContextVar[frozenset[sympy.Symbol]] = ContextVar("pathsum_levels", default=frozenset())
+
+
+@contextmanager
+def dimensional(dims: Sequence[Expr | None]) -> Iterator[None]:
+    """A scope in which each symbol of ``dims`` is a register dimension, at least 2."""
+    token = _LEVELS.set(_LEVELS.get() | {d for d in dims if isinstance(d, sympy.Symbol)})
+    try:
+        yield
+    finally:
+        _LEVELS.reset(token)
+
+
+def _lower(e: Expr) -> Expr | None:
+    """A number ``e`` is never below, from the lower bounds of its symbols; None without one."""
+    if e.is_number:
+        return e if e.is_real else None
+    if e.is_Symbol:
+        lo = (_RANGES.get() or {}).get(e, (None, None))[0]
+        known = _lower(lo) if lo is not None and lo.is_finite else None
+        least = TWO if e in _LEVELS.get() else None
+        if least is None and e.is_nonnegative:
+            least = sympy.S.One if e.is_integer and e.is_positive else sympy.S.Zero
+        return max((x for x in (known, least) if x is not None), default=None)
+    if e.is_Add or e.is_Mul:
+        lows = [x for a in e.args if (x := _lower(a)) is not None]
+        if len(lows) < len(e.args):
+            return None
+        if e.is_Add:
+            return sympy.Add(*lows)
+        return sympy.Mul(*lows) if all(x >= 0 for x in lows) else None
+    if e.is_Pow:
+        base, exponent = _lower(e.base), _lower(e.exp)
+        if base is not None and exponent is not None and base >= 1 and exponent >= 0:
+            return base**exponent
+    return None
+
+
+def _zero_part(c: Expr) -> Expr:
+    """The factors of the numerator of ``c`` not proved nonzero over the running scopes; 1 when
+    ``c`` is nonzero wherever it is defined."""
+    out = sympy.S.One
+    for f in sympy.Mul.make_args(sympy.factor(sympy.together(c))):
+        base = f
+        if f.is_Pow and f.exp.is_Rational:
+            if f.exp < 0:
+                continue
+            base = f.base
+        lows = (_lower(expand(base)), _lower(expand(-base)))
+        if base.is_nonzero or any(x is not None and x > 0 for x in lows):
+            continue
+        out *= base
+    return out
 
 
 def _nonnegative(e: Expr) -> bool:
@@ -927,6 +1015,13 @@ def _merge_i_powers(e: sympy.Mul) -> Expr:
     return sympy.Mul(*rest) * sympy.I ** expand(power)
 
 
+def _circular(expr: Expr) -> Expr | None:
+    """:func:`diracula.circular.canonical` of an ``expr`` that is large or has a long sum in a
+    product; None for the others."""
+    large = circular.heavy(expr) or circular.tangled(expr)
+    return circular.canonical(expr) if large else None
+
+
 def tidy(expr: Expr) -> Expr:
     """``expr`` with numeric bases of symbolic powers split into prime powers."""
 
@@ -937,6 +1032,9 @@ def tidy(expr: Expr) -> Expr:
         return sympy.Mul(*(sympy.Integer(q) ** expand(k * p.exp) for q, k in primes.items()))
 
     expr = sympy.sympify(expr)
+    short = _circular(expr)
+    if short is not None:
+        return short
     if expr.has(sympy.exp):
         expr = expr.replace(
             lambda e: isinstance(e, sympy.exp) and e.exp == 0, lambda e: sympy.S.One
@@ -1623,10 +1721,21 @@ def inner(a: State, b: State) -> Expr:
             raise PathSumError("cannot contract states of different widths or dimensions")
         a, b = merge(a, 0, len(a.widths)), merge(b, 0, len(b.widths))
     total: Expr = sympy.S.Zero
-    for ta in a.terms:
-        for tb in (fresh(t) for t in b.terms):
-            total += _contract(ta, tb, a.widths, a.dims)
-    return real_form(_simp(_delta_tidy(total)))
+    with dimensional(a.dims):
+        for ta in a.terms:
+            for tb in (fresh(t) for t in b.terms):
+                total += _contract(ta, tb, a.widths, a.dims)
+        return _join_deltas(real_form(_simp(_delta_tidy(total))))
+
+
+def _join_deltas(e: Expr) -> Expr:
+    """A sum with the terms that share a delta joined, their coefficient factored."""
+    terms = sympy.Add.make_args(e)
+    deltas = [
+        f for t in terms for f in sympy.Mul.make_args(t) if isinstance(f, sympy.KroneckerDelta)
+    ]
+    shared = [f for f in dict.fromkeys(deltas) if deltas.count(f) > 1]
+    return sympy.collect(e, shared, sympy.factor) if shared and not e.has(sympy.Sum) else e
 
 
 def _contract(
@@ -1839,6 +1948,7 @@ def _eliminate_deltas(t: Term) -> Term:
                     )
                     or (val.is_Integer and b.lo.is_Integer and b.lo <= val and _at_least(b.hi, val))
                     or val == b.lo
+                    or (val.is_Integer and b.lo.is_Integer and b.lo <= val and _reaches(b.hi, val))
                     or (other is not None and same(other.lo, b.lo) and same(other.hi, b.hi))
                     or same(val, b.hi)
                 )
@@ -2012,6 +2122,12 @@ def _at_least(hi: Expr, v: Expr) -> bool:
     return all(sympy.diff(hi, x).xreplace({y: sympy.S.One for y in syms}).is_positive for x in syms)
 
 
+def _reaches(hi: Expr, v: Expr) -> bool:
+    """Whether ``hi >= v`` by the lower bounds of the symbols of ``hi``."""
+    low = _lower(expand(hi - v))
+    return low is not None and bool(low >= 0)
+
+
 def _reduce_mods(t: Term) -> Term:
     """``Mod(b, D)`` with b a bound index over ``0..D-1`` replaced by b, and ``bitdot(c, b)``
     with b over ``0..1`` by ``(c mod 2) b``."""
@@ -2089,6 +2205,27 @@ def _reindex_digit_shifts(t: Term) -> Term:
     return Term(t.amp, t.bound, tuple(kets))
 
 
+def _reindex_ladders(t: Term, s: State) -> Term:
+    """A qubit ket that is a :func:`_linear_inverse` image of a full-range bound index b, b in
+    no other ket and not in the amplitude, replaced by b."""
+    kets = list(t.kets)
+    for r, k in enumerate(kets):
+        bits = _qubit_count(s.widths[r], s.dims[r])
+        if bits is None or not isinstance(k, (xorladder, xor)):
+            continue
+        for b in t.bound:
+            if (
+                b.symbol in k.free_symbols
+                and _full_range(b, s.widths[r], s.dims[r])
+                and b.symbol not in t.amp.free_symbols
+                and not any(b.symbol in x.free_symbols for j, x in enumerate(kets) if j != r)
+                and _linear_inverse(k, b.symbol, bits) is not None
+            ):
+                kets[r] = b.symbol
+                break
+    return Term(t.amp, t.bound, tuple(kets))
+
+
 def _shift_pair(x: sympy.KroneckerDelta) -> Expr | None:
     """``[a = b]`` for ``[dshift(a, k, d, w) = dshift(b, k, d, w)]`` with a and b in
     ``0..d^w-1`` over the running :func:`ranged` scope."""
@@ -2121,11 +2258,43 @@ def _reindex_reflections(t: Term) -> Term:
     return t
 
 
+def _listed(s: State) -> list[Term] | None:
+    """The terms of a sum of literal basis states whose amplitudes are large together and fit
+    :mod:`diracula.circular`: one per basis state, in order, each amplitude in the shorter of
+    its canonical and its tidied form; None for the others."""
+    if any(t.bound or not all(k.is_Integer for k in t.kets) for t in s.terms):
+        return None
+    amps = [t.amp for t in s.terms]
+    large = circular.heavy(*amps) or any(map(circular.tangled, amps))
+    if not large or not all(map(circular.fits, amps)):
+        return None
+    joined: dict[tuple[Expr, ...], list[Expr]] = {}
+    for t in s.terms:
+        joined.setdefault(t.kets, []).append(t.amp)
+    terms = []
+    for kets in sorted(joined, key=lambda v: tuple(map(int, v))):
+        amp = sympy.Add(*joined[kets])
+        short = circular.canonical(amp)
+        if short is None:
+            return None
+        if not circular.heavy(amp) and not circular.tangled(amp):
+            plain = tidy(amp)
+            if circular.nodes(plain) < circular.nodes(short) and short != 0:
+                short = plain
+        if short != 0:
+            terms.append(Term(short, (), kets))
+    return terms
+
+
 def simplify(s: State) -> State:
     """Terms tidied, zero terms dropped, and bound indices outside every ket summed out."""
+    listed = _listed(s)
+    if listed:
+        return _with(s, terms=listed)
     terms = []
     for part in (p for t in s.terms for p in _delta_parts(t)):
         t = _reindex_digit_shifts(_reindex_reflections(_reindex_shifts(_reduce_mods(part))))
+        t = _reindex_ladders(t, s)
         amp = tidy(t.amp)
         bound = list(t.bound)
         for b in list(bound):
@@ -2148,6 +2317,16 @@ def simplify(s: State) -> State:
             if geo is not None:
                 amp = _delta_tidy(tidy(geo))
                 bound.remove(b)
+        inner_bounds = [b for b in bound if not any(b.symbol in k.free_symbols for k in t.kets)]
+        while inner_bounds:
+            found = _digit_product(
+                amp, inner_bounds, {x.symbol: x.hi + 1 for x in bound if x.lo == 0}
+            )
+            if found is None:
+                break
+            amp = _delta_tidy(tidy(found[0]))
+            bound = [b for b in bound if b not in inner_bounds or b in found[1]]
+            inner_bounds = found[1]
         t = _reduce_mods(_eliminate_deltas(Term(amp, tuple(bound), t.kets)))
         amp = tidy(t.amp)
         if amp == 0:
@@ -2262,8 +2441,26 @@ def _pin_digits(t: Term, s: State) -> Term:
         v = _pinned_digit(t.amp, b.symbol, b.lo, int(b.hi - b.lo) + 1)
         if v is not None:
             t = _subs_term(t, {b.symbol: v})
-            return _pin_digits(Term(tidy(sympy.simplify(t.amp)), t.bound, t.kets), s)
+            return _pin_digits(Term(tidy(_plain_simplify(t.amp)), t.bound, t.kets), s)
     return t
+
+
+def _plain_simplify(e: Expr) -> Expr:
+    """``sympy.simplify``, or :func:`diracula.circular.canonical` where it applies to an
+    :func:`diracula.circular.knotty` ``e``."""
+    short = circular.canonical(e) if circular.knotty(e) else None
+    return sympy.simplify(e) if short is None else short
+
+
+def _is_wave(e: Expr) -> bool:
+    """Whether ``e`` holds a sine or cosine and :func:`diracula.circular.canonical` reads it."""
+    return bool(e.has(sympy.sin, sympy.cos)) and circular.fits(e)
+
+
+def _vanishes(e: Expr) -> bool:
+    """Whether the canonical or simplified form of ``e`` is 0."""
+    short = circular.canonical(e) if _is_wave(e) else None
+    return bool((_plain_simplify(e) if short is None else short) == 0)
 
 
 def _pinned_digit(amp: Expr, sym: sympy.Symbol, lo: Expr, size: int) -> Expr | None:
@@ -2288,7 +2485,14 @@ def _pinned_digit(amp: Expr, sym: sympy.Symbol, lo: Expr, size: int) -> Expr | N
         else:
             return None
         coeffs[j] = coeffs.get(j, sympy.S.Zero) + c * sympy.exp(2 * sympy.pi * sympy.I * phase)
-    if len(coeffs) < size or any(sympy.simplify(c) == 0 for c in coeffs.values()):
+    if len(coeffs) < size or any(_vanishes(c) for c in coeffs.values()):
+        return None
+    if any(_is_wave(c) for c in coeffs.values()):
+        for k in range(size):
+            w = sympy.exp(-2 * sympy.pi * sympy.I * k / size)
+            gaps = (coeffs[j] - coeffs[0] * w**j for j in range(1, size))
+            if all(_vanishes(x) for x in gaps):
+                return lo + k
         return None
     ratio = sympy.simplify(coeffs[1] / coeffs[0]) if size > 1 else sympy.S.One
     turns = sympy.nsimplify(sympy.arg(ratio) / (2 * sympy.pi))
@@ -2553,6 +2757,9 @@ def _simp(e: Expr) -> Expr:
         )
     if e.has(sympy.Sum):
         return e
+    short = circular.canonical(e) if circular.knotty(e) else _circular(e)
+    if short is not None:
+        return short
     out = sympy.simplify(e)
     cancelled = _cancel_powers(out)
     return cancelled if sympy.count_ops(cancelled) < sympy.count_ops(out) else out
@@ -2625,6 +2832,42 @@ def _solve_xor(
     return None
 
 
+def _solve_ladder(
+    lhs: Expr, rhs: Expr, bound: list[Bound], width: Expr, dim: Expr
+) -> tuple[Expr, Expr] | None:
+    """``(u, value)`` solving ``lhs = rhs`` for a full-range bound index u of a qubit register
+    that ``lhs`` maps by :func:`_linear_inverse`."""
+    bits = _qubit_count(width, dim)
+    if bits is None or not isinstance(lhs, (xorladder, xor)):
+        return None
+    with ranged({b.symbol: (b.lo, b.hi) for b in bound}):
+        for b in bound:
+            u = b.symbol
+            if u in lhs.free_symbols and _bound_ok(u, rhs, bound, width, dim):
+                back = _linear_inverse(lhs, u, bits)
+                if back is not None:
+                    return u, _clear_ladders(back(rhs), bits)
+    return None
+
+
+def _solve_alike(
+    lhs: Expr, rhs: Expr, bound: list[Bound], width: Expr, dim: Expr
+) -> tuple[Expr, Expr] | None:
+    """``(u, v)`` solving ``f(u) = f(v)`` for full-range bound indices u and v of a qubit
+    register and an :func:`_unipotent` f."""
+    bits = _qubit_count(width, dim)
+    if bits is None or not (isinstance(lhs, xor) and isinstance(rhs, xor)):
+        return None
+    full = [b.symbol for b in bound if _full_range(b, width, dim)]
+    with ranged({b.symbol: (b.lo, b.hi) for b in bound}):
+        for u in (x for x in full if x in lhs.free_symbols):
+            for v in (x for x in full if x in rhs.free_symbols and x != u):
+                alike = _xor_expand(lhs.xreplace({u: v})) == _xor_expand(rhs)
+                if alike and _unipotent(lhs, u, bits):
+                    return u, v
+    return None
+
+
 def _sign_exponent(
     e: Expr, summed: Sequence[sympy.Symbol], bits: frozenset[sympy.Symbol] = frozenset()
 ) -> Expr:
@@ -2691,6 +2934,8 @@ def _signs(
     """``amp`` with its factors of -1 joined and their exponents in :func:`_sign_exponent`
     form."""
     amp = sympy.sympify(amp)
+    if circular.heavy(amp) and circular.fits(amp) and not circular.signs(amp):
+        return amp
     dummies = sorted(
         (x for x in amp.free_symbols | set(summed) | set(bits) if isinstance(x, sympy.Dummy)),
         key=sympy.default_sort_key,
@@ -2904,6 +3149,329 @@ def _digit_character(amp: Expr, b: Bound) -> Expr | None:
     return rest * sympy.exp(2 * sympy.pi * sympy.I * other) * size
 
 
+_DIGIT_CAP = 4096
+_DIGIT_ATOMS = (pop, bitdot, dsum, ddot)
+
+
+@dataclass(frozen=True)
+class _Digits:
+    """Registers of ``w`` base-``d`` digits read digit by digit."""
+
+    d: int
+    w: Expr
+
+    def at(self, e: Expr, digit: dict[sympy.Symbol, int]) -> int | None:
+        """The digit of ``e`` at a position where each symbol has the digit ``digit``: a symbol,
+        a repeated digit ``c (d^w - 1)/(d - 1)``, an xor of these or a digitwise complement
+        ``d^w - 1 - v``; None otherwise."""
+        if e in digit:
+            return digit[e]
+        if e == 0:
+            return 0
+        if isinstance(e, xor) and self.d == 2:
+            a, b = (self.at(x, digit) for x in e.args)
+            return None if a is None or b is None else a ^ b
+        if e.is_Add and e.free_symbols & set(digit):
+            v = expand(sympy.Integer(self.d) ** self.w - 1 - e)
+            inside = None if v.is_Add else self.at(v, digit)
+            return None if inside is None else self.d - 1 - inside
+        if e.free_symbols & set(digit) or same(self.w, 0):
+            return None
+        c = sympy.cancel(e * (self.d - 1) / (sympy.Integer(self.d) ** self.w - 1))
+        return int(c) if c.is_Integer and 0 <= c < self.d else None
+
+    def linear(self, e: Expr, syms: set[sympy.Symbol]) -> list[tuple[Expr, Expr | None]] | None:
+        """``(c, atom)`` per term of ``e``, atom a digit function of ``syms`` or None for a term
+        free of them; None when a term is neither."""
+        out: list[tuple[Expr, Expr | None]] = []
+        for term in sympy.Add.make_args(expand(e)):
+            if not term.free_symbols & syms:
+                out.append((term, None))
+                continue
+            hits = [
+                a
+                for a in sympy.Mul.make_args(term)
+                if isinstance(a, _DIGIT_ATOMS) and a.free_symbols & syms
+            ]
+            if len(hits) != 1:
+                return None
+            c = term / hits[0]
+            base = hits[0].args[-1] if isinstance(hits[0], (dsum, ddot)) else TWO
+            if c.free_symbols & syms or base != self.d:
+                return None
+            out.append((c, hits[0]))
+        return out
+
+    def share(
+        self, terms: Sequence[tuple[Expr, Expr | None]], digit: dict[sympy.Symbol, int]
+    ) -> Expr | None:
+        """The part of ``sum c atom`` one position with the digits ``digit`` contributes."""
+        total: Expr = sympy.S.Zero
+        for c, atom in terms:
+            if atom is None:
+                continue
+            count = 1 if isinstance(atom, (pop, dsum)) else 2
+            values = [self.at(a, digit) for a in atom.args[:count]]
+            if any(v is None for v in values):
+                return None
+            total += c * math.prod(cast(list[int], values))
+        return total
+
+    def each(self, terms: Sequence[tuple[Expr, Expr | None]]) -> Expr:
+        """The terms of ``terms`` without an atom divided over the positions."""
+        const = sympy.Add(*(c for c, atom in terms if atom is None))
+        return sympy.cancel(const / self.w) if const != 0 else const
+
+    def count(self, v: Expr) -> Expr:
+        return dsum(v, sympy.Integer(self.d))
+
+    def repeated(self, c: int) -> Expr:
+        """The value whose every digit is ``c``."""
+        return c * (sympy.Integer(self.d) ** self.w - 1) / (self.d - 1)
+
+
+def _digit_width(size: Expr, d: int) -> Expr | None:
+    """w with ``size = d^w``."""
+    if size.is_Integer:
+        w = sympy.multiplicity(d, int(size)) if size > 1 else 0
+        return sympy.Integer(w) if d**w == int(size) else None
+    w = sympy.simplify(sympy.expand_log(sympy.log(size, d), force=True))
+    return w if w.is_integer is not False and same(sympy.Integer(d) ** w, size) else None
+
+
+def _digit_product(
+    amp: Expr, summed: Sequence[Bound], limits: dict[sympy.Symbol, Expr]
+) -> tuple[Expr, list[Bound]] | None:
+    """``amp`` with a group of the indices ``summed`` over ``0..d^w - 1`` summed out, and the
+    indices left, when its factors in them are products over digit positions: the sum is the
+    product over the positions of the sum over one digit of each index."""
+    factors = sympy.Mul.make_args(amp)
+    seen: set[sympy.Symbol] = set()
+    for start in summed:
+        if start.symbol in seen or start.symbol not in amp.free_symbols or start.lo != 0:
+            continue
+        group = {start.symbol}
+        while True:
+            near = [f for f in factors if f.free_symbols & group]
+            grown = {b.symbol for b in summed if any(b.symbol in f.free_symbols for f in near)}
+            if grown == group:
+                break
+            group = grown
+        seen |= group
+        bounds = [b for b in summed if b.symbol in group]
+        size = start.hi + 1
+        if any(b.lo != 0 or not same(b.hi + 1, size) for b in bounds):
+            continue
+        inner_sum = _digit_group(near, [b.symbol for b in bounds], size, limits)
+        if inner_sum is not None:
+            rest = sympy.Mul(*(f for f in factors if not f.free_symbols & group))
+            return rest * inner_sum, [b for b in summed if b.symbol not in group]
+    return None
+
+
+def _digit_group(
+    factors: Sequence[Expr],
+    summed: Sequence[sympy.Symbol],
+    size: Expr,
+    limits: dict[sympy.Symbol, Expr],
+) -> Expr | None:
+    """:func:`_digit_product` for one group of indices and the factors that hold them."""
+    atoms = {a for f in factors for a in f.atoms(*_DIGIT_ATOMS) if a.free_symbols & set(summed)}
+    bases = {a.args[-1] if isinstance(a, (dsum, ddot)) else TWO for a in atoms}
+    if len(bases) != 1:
+        return None
+    base = bases.pop()
+    if not base.is_Integer or base < 2:
+        return None
+    d = int(base)
+    w = _digit_width(size, d)
+    if w is None:
+        return None
+    reg = _Digits(d, w)
+    powers: dict[Expr, Expr] = {}
+    deltas: list[sympy.KroneckerDelta] = []
+    for f in factors:
+        if isinstance(f, sympy.exp):
+            powers[sympy.E] = powers.get(sympy.E, sympy.S.Zero) + f.args[0]
+        elif f.is_Pow and not f.base.free_symbols & set(summed):
+            powers[f.base] = powers.get(f.base, sympy.S.Zero) + f.exp
+        elif isinstance(f, sympy.KroneckerDelta):
+            deltas.append(f)
+        else:
+            return None
+    held: set[sympy.Symbol] = set()
+    for e in powers.values():
+        for a in e.atoms(*_DIGIT_ATOMS):
+            count = 1 if isinstance(a, (pop, dsum)) else 2
+            held |= {x for v in a.args[:count] for x in v.free_symbols}
+    for f in deltas:
+        held |= f.free_symbols
+    scope = Bound(sympy.Dummy(), sympy.S.Zero, size - 1)
+    free = sorted(
+        (
+            x
+            for x in held - set(summed)
+            if (x in limits and same(limits[x], size)) or _in_known_range(x, scope)
+        ),
+        key=sympy.default_sort_key,
+    )
+    syms = [*free, *summed]
+    if d ** len(syms) > _DIGIT_CAP:
+        return None
+    outside = sympy.S.One
+    linear: list[tuple[Expr, list[tuple[Expr, Expr | None]], Expr]] = []
+    solid = {b: bool(b.is_nonzero or (b.is_number and _digit_entry(b) != 0)) for b in powers}
+    for b, e in powers.items():
+        terms = reg.linear(e, set(syms))
+        if terms is None:
+            return None
+        each = reg.each(terms)
+        if not each.is_Integer:
+            if not solid[b]:
+                return None
+            outside *= b ** sympy.Add(*(c for c, atom in terms if atom is None))
+            each = sympy.S.Zero
+        linear.append((b, terms, each))
+    tests: list[tuple[Expr, ...]] = []
+    for f in deltas:
+        tests.append(tuple(f.args))
+    table: dict[tuple[int, ...], Expr] = {}
+    signs: dict[int, int] = {}
+    for pattern in itertools.product(range(d), repeat=len(syms)):
+        digit = dict(zip(syms, pattern, strict=True))
+        value: Expr = sympy.S.One
+        for k, (left, right) in enumerate(tests):
+            a, c = reg.at(left, digit), reg.at(right, digit)
+            if a is None or c is None:
+                terms = reg.linear(left - right, set(syms))
+                gap = None if terms is None else reg.share(terms, digit)
+                if terms is None or gap is None:
+                    return None
+                gap += reg.each(terms)
+                if not gap.is_Rational:
+                    return None
+                if gap != 0 and signs.setdefault(k, 1 if gap > 0 else -1) * gap < 0:
+                    return None
+                a, c = int(gap != 0), 0
+            if a != c:
+                value = sympy.S.Zero
+        for b, terms, each in linear if value != 0 else ():
+            e = reg.share(terms, digit)
+            if e is None:
+                return None
+            e = expand(e + each)
+            if not (solid[b] or (e.is_Integer and e >= 0)):
+                return None
+            value *= b**e
+        key = pattern[: len(free)]
+        table[key] = table.get(key, sympy.S.Zero) + value
+    closed = _digit_form({k: _digit_entry(v) for k, v in table.items()}, free, reg)
+    return None if closed is None else outside * closed
+
+
+def _digit_entry(v: Expr) -> Expr:
+    """A one-position sum in lowest terms, 0 when it vanishes."""
+    v = expand(v)
+    return sympy.S.Zero if v == 0 or sympy.simplify(v) == 0 else v
+
+
+def _digit_form(
+    table: dict[tuple[int, ...], Expr], free: Sequence[Expr], reg: _Digits
+) -> Expr | None:
+    """``prod_p table[digits of free at p]`` over the positions p: deltas where the table
+    vanishes off one digit value or off equal or complementary digits, then powers with digit
+    counts as exponents; None when these counts do not express it."""
+    d = reg.d
+    support = [k for k, v in table.items() if v != 0]
+    if not support:
+        return sympy.KroneckerDelta(reg.w, 0)
+    for i, u in enumerate(free):
+        others = [*free[:i], *free[i + 1 :]]
+        found = {k[i] for k in support}
+        if len(found) == 1:
+            (c,) = found
+            rest = {k[:i] + k[i + 1 :]: v for k, v in table.items() if k[i] == c}
+            tail = _digit_form(rest, others, reg)
+            return None if tail is None else sympy.KroneckerDelta(u, reg.repeated(c)) * tail
+        for j in range(i):
+            for flip in (0, 1) if d == 2 else (0,):
+                if any(k[i] != k[j] ^ flip for k in support):
+                    continue
+                rest = {k[:i] + k[i + 1 :]: v for k, v in table.items() if k[i] == k[j] ^ flip}
+                tail = _digit_form(rest, others, reg)
+                other = reg.repeated(1) - free[j] if flip else free[j]
+                return None if tail is None else sympy.KroneckerDelta(u, other) * tail
+    if not free:
+        return table[()] ** reg.w
+    if d == 2 and len(free) <= 2:
+        return _bit_counts(table, free, reg)
+    if len(support) < len(table):
+        return None
+    zero = (0,) * len(free)
+
+    def unit(*at: int) -> tuple[int, ...]:
+        return tuple(int(k in at) for k in range(len(free)))
+
+    first = table[zero]
+    single = [table[unit(i)] / first for i in range(len(free))]
+    pairs = {
+        (i, j): table[unit(i, j)] / (first * single[i] * single[j])
+        for i in range(len(free))
+        for j in range(i)
+    }
+    if not all(v.is_number for v in table.values()):
+        return None
+    for k, v in table.items():
+        model = first * sympy.Mul(*(r**x for r, x in zip(single, k, strict=True)))
+        model *= sympy.Mul(*(r ** (k[i] * k[j]) for (i, j), r in pairs.items()))
+        if v != model and sympy.simplify(sympy.expand_complex(v - model)) != 0:
+            return None
+    out = first**reg.w
+    for r, u in zip(single, free, strict=True):
+        out *= _digit_ratio(r) ** reg.count(u)
+    for (i, j), r in pairs.items():
+        out *= _digit_ratio(r) ** ddot(free[i], free[j], sympy.Integer(d))
+    return out
+
+
+def _digit_ratio(r: Expr) -> Expr:
+    """A quotient of one-position sums simplified."""
+    return sympy.S.One if sympy.simplify(r - 1) == 0 else sympy.radsimp(sympy.simplify(r))
+
+
+def _bit_counts(table: dict[tuple[int, ...], Expr], free: Sequence[Expr], reg: _Digits) -> Expr:
+    """``prod_p table[bits of free at p]`` for one or two values: each entry to the number of
+    positions with its bits, written with popcounts, those of a vanishing entry's delta used in
+    the exponents of numbers."""
+    u = free[0]
+    v = free[1] if len(free) == 2 else sympy.S.Zero
+    ones, twos, both = pop(u), pop(v), bitdot(u, v)
+    counts: dict[tuple[int, ...], Expr] = {(1, 1): both, (1, 0): ones - both, (0, 1): twos - both}
+    counts[0, 0] = reg.w - ones - twos + both
+    if len(free) == 1:
+        counts = {(0,): reg.w - ones, (1,): ones}
+    out: Expr = sympy.S.One
+    plain = dict(counts)
+    known: dict[tuple[int, ...], Expr] = {
+        (1, 1): sympy.S.Zero,
+        (1, 0): ones,
+        (0, 1): twos,
+        (0, 0): ones + twos - reg.w,
+    }
+    for key, value in table.items():
+        if value == 0:
+            parts = sympy.Add.make_args(expand(counts[key]))
+            left = sympy.Add(*(p for p in parts if not p.could_extract_minus_sign()))
+            out *= sympy.KroneckerDelta(left, expand(left - counts[key]))
+            counts = {k: expand(c.xreplace({both: known[key]})) for k, c in counts.items()}
+    exponents: dict[Expr, Expr] = {}
+    for key, value in table.items():
+        if value not in (0, 1):
+            count = counts[key] if value.is_number else plain[key]
+            exponents[value] = exponents.get(value, sympy.S.Zero) + count
+    return out * sympy.Mul(*(b ** expand(e) for b, e in exponents.items()))
+
+
 def _repeated_partners(
     parts: Sequence[tuple[Expr, Expr]], d: int, width: int, size: Expr
 ) -> Expr | None:
@@ -2969,6 +3537,10 @@ def _delta_tidy(e: Expr) -> Expr:
     e = e.replace(
         lambda x: isinstance(x, sympy.KroneckerDelta) and _affine_delta(x) is not None,
         _affine_delta,
+    )
+    e = e.replace(
+        lambda x: isinstance(x, sympy.KroneckerDelta) and _nonzero_factor(x) is not None,
+        _nonzero_factor,
     )
     e = e.replace(
         lambda x: (
@@ -3065,6 +3637,57 @@ def _affine_delta(x: sympy.KroneckerDelta) -> Expr | None:
     return None
 
 
+def _common_factor(x: sympy.KroneckerDelta) -> tuple[Expr, Expr] | None:
+    """``(c, [u = v])`` for ``[a = b]`` with ``a - b = c (u - v)``, c a symbolic coefficient, u a
+    dummy and v a rational combination of the other dummies plus a constant; else None."""
+    diff = expand(x.args[0] - x.args[1])
+    syms = {u for u in diff.free_symbols if isinstance(u, sympy.Dummy)}
+    coeffs: dict[sympy.Symbol, Expr] = {}
+    const = sympy.S.Zero
+    for term in sympy.Add.make_args(diff):
+        mine = term.free_symbols & syms
+        if not mine:
+            const += term
+            continue
+        u = next(iter(mine))
+        c = term / u
+        if len(mine) > 1 or u in c.free_symbols:
+            return None
+        coeffs[u] = coeffs.get(u, sympy.S.Zero) + c
+    if not coeffs or all(c.is_number for c in coeffs.values()):
+        return None
+    (u, c), *rest = sorted(coeffs.items(), key=lambda uc: sympy.default_sort_key(uc[0]))
+    value = -sympy.cancel(sympy.together(const / c))
+    if not value.is_integer and not value.is_Rational:
+        return None
+    for v, k in rest:
+        ratio = sympy.cancel(sympy.together(k / c))
+        if not ratio.is_Rational:
+            return None
+        value -= ratio * v
+    if value.is_integer is False:
+        return c, sympy.S.Zero
+    return c, sympy.KroneckerDelta(u, value)
+
+
+def _nonzero_factor(x: sympy.KroneckerDelta) -> Expr | None:
+    """``[u = v]`` for ``[c u = c v]`` with c proved nonzero; else None."""
+    found = _common_factor(x)
+    return found[1] if found is not None and _zero_part(found[0]) == 1 else None
+
+
+def _split_factors(amp: Expr, syms: set[sympy.Symbol]) -> Expr | None:
+    """``amp`` with each ``[c u = c v]`` on the indices ``syms`` written as
+    ``[u = v] + [c = 0] (1 - [u = v])``; None without one."""
+    mapping = {}
+    for f in amp.atoms(sympy.KroneckerDelta):
+        found = _common_factor(f) if f.free_symbols & syms else None
+        if found is not None:
+            c, core = found
+            mapping[f] = core + sympy.KroneckerDelta(expand(_zero_part(c)), 0) * (1 - core)
+    return amp.xreplace(mapping) if mapping else None
+
+
 def _complement(x: xor) -> Expr | None:
     """``c - v`` for ``xor(v, c)`` with ``c = 2^w - 1`` and v in ``0..c`` over the running
     :func:`ranged` scope; else None."""
@@ -3140,6 +3763,14 @@ def _close_bounded(
                 bound.remove(b)
                 progress = True
                 break
+        found = _digit_product(amp, bound, limits) if not progress else None
+        if found is not None:
+            amp, bound, progress = _delta_tidy(tidy(found[0])), found[1], True
+    parts = _split_factors(amp, {b.symbol for b in bound}) if bound else None
+    if parts is not None:
+        done = _close(parts, bound, limits, digits_ok)
+        if not done.has(sympy.Sum):
+            return done
     if bound and digits_ok:
         done = _close_by_digits(amp, bound, limits)
         if done is not None:
@@ -3343,8 +3974,14 @@ def _pinned(
     bound = list(ta.bound + tb.bound)
     eqs = list(zip(ta.kets, tb.kets, widths, dims, strict=True))
     deltas: list[Expr] = []
-    while eqs:
+    waiting: list[tuple[Expr, Expr, Expr | None, Expr | None]] = []
+    while eqs or waiting:
+        if not eqs:
+            deltas.extend(sympy.KroneckerDelta(x, y) for x, y, _, _ in waiting)
+            break
         lhs, rhs, w, d = eqs.pop()
+        if lhs.has(xorladder) or rhs.has(xorladder):
+            lhs, rhs = (_clear_ladders(x, _qubit_count(w, d)) for x in (lhs, rhs))
         if expand(lhs - rhs) == 0 or _xor_expand(lhs) == _xor_expand(rhs):
             continue
         pick = next(
@@ -3352,16 +3989,29 @@ def _pinned(
         )
         if pick is None:
             pick = _solve_xor(lhs, rhs, bound, w, d) or _solve_xor(rhs, lhs, bound, w, d)
+        if pick is None:
+            pick = (
+                _solve_ladder(lhs, rhs, bound, w, d)
+                or _solve_ladder(rhs, lhs, bound, w, d)
+                or _solve_alike(lhs, rhs, bound, w, d)
+            )
         if pick is not None:
             sym, val = pick
             mapping = {sym: val}
             amp = amp.xreplace(mapping)
-            eqs = [(x.xreplace(mapping), y.xreplace(mapping), ww, dd) for x, y, ww, dd in eqs]
+            eqs = [
+                (x.xreplace(mapping), y.xreplace(mapping), ww, dd)
+                for x, y, ww, dd in (*waiting, *eqs)
+            ]
+            waiting = []
             deltas = [e.xreplace(mapping) for e in deltas]
             bound = [x for x in bound if x.symbol != sym]
             continue
         if lhs.is_Integer and rhs.is_Integer:
             return sympy.S.Zero, []
+        if isinstance(lhs, xor) and isinstance(rhs, xor):
+            waiting.append((lhs, rhs, w, d))
+            continue
         deltas.append(sympy.KroneckerDelta(lhs, rhs))
     return amp * sympy.Mul(*deltas), bound
 
@@ -3396,6 +4046,14 @@ def _chord2(f: Expr) -> Expr | None:
     return 4 * sympy.sin(expand((x - y) / 2)) ** 2
 
 
+def _phases(e: Expr) -> bool:
+    """Whether ``e`` is a number or a sum of constants times unit phases."""
+    return bool(e.is_number) or all(
+        all(f.is_number or _phase_angle(f) is not None for f in sympy.Mul.make_args(t))
+        for t in sympy.Add.make_args(e)
+    )
+
+
 def _abs2(a: Expr) -> Expr:
     """``|a|^2``, factor by factor where the factors are signs, phases, deltas, positive or
     chords ``e^{iX} - e^{iY}``."""
@@ -3422,6 +4080,9 @@ def _abs2(a: Expr) -> Expr:
             continue
         if f.is_positive or f.is_negative:
             out *= f**2
+            continue
+        if f.is_Pow and f.exp.is_integer and not f.exp.is_number and _phases(f.base):
+            out *= real_form(_simp(expand(f.base * conjugate(f.base)))) ** f.exp
             continue
         if isinstance(f, sympy.Add) and _chord2(f) is not None:
             out *= _chord2(f)
@@ -3548,7 +4209,9 @@ def _born(s: State, prob: Expr, zs: Sequence[sympy.Symbol]) -> Distribution:
 
 def _branch_prob(rest: Expr, mapping: dict[sympy.Basic, Expr]) -> Expr:
     p = real_form(_delta_tidy(tidy(_simp(rest).xreplace(mapping))))
-    if p.free_symbols and not p.has(sympy.Sum, sympy.KroneckerDelta, sympy.Piecewise):
+    if p.free_symbols and not p.has(
+        sympy.Sum, sympy.KroneckerDelta, sympy.Piecewise, *_DIGIT_ATOMS
+    ):
         p = sympy.factor(p)
     return p
 
@@ -3654,39 +4317,82 @@ def distribution(s: State | Mixed) -> Distribution:
         return _born(layout, amp / tr, zs)
     if s.bra:
         raise PathSumError("measure a ket, not a bra")
-    s = simplify(s)
+    with dimensional(s.dims):
+        return _distribution(simplify(s))
+
+
+def _distribution(s: State) -> Distribution:
+    """:func:`distribution` of a simplified ket."""
     if all(t.amp == 0 for t in s.terms):
         raise PathSumError("cannot measure the zero vector")
+    listed = _listed_distribution(s)
+    if listed is not None:
+        return listed
     zs = _register_symbols(s)
     limits = {z: s.levels(k) for k, z in enumerate(zs)}
     amp = amplitude(s, zs, limits)
+    if amp.has(sympy.Sum):
+        direct = _injective_distribution(s)
+        if direct is not None:
+            return direct
     norm = norm2(s)
     if norm == 0:
         raise PathSumError("cannot measure the zero vector")
-    out = _born(s, _abs2(amp) / norm, zs)
-    if any(br.prob.has(sympy.Sum) for br in out.branches):
-        return _injective_distribution(s, norm) or out
-    return out
+    return _born(s, _abs2(amp) / norm, zs)
 
 
-def _injective(v: Expr, x: sympy.Symbol) -> bool:
-    """Whether ``v`` is ``a x + c``, ``a b^(e x + f) + c`` (integer b > 1) with a, e nonzero
-    and free of x."""
-    _, core = v.as_independent(x, as_Add=True)
-    scale, core = core.as_independent(x, as_Add=False)
+def _listed_distribution(s: State) -> Distribution | None:
+    """The distribution of a ket of distinct literal basis states with large amplitudes that
+    :func:`diracula.circular.squares` reads; None for the others."""
+    kets = [t.kets for t in s.terms]
+    if (
+        any(t.bound for t in s.terms)
+        or not all(k.is_Integer for v in kets for k in v)
+        or len(set(kets)) < len(kets)
+        or not (
+            circular.heavy(*(t.amp for t in s.terms))
+            or any(circular.long(t.amp) or circular.knotty(t.amp) for t in s.terms)
+        )
+    ):
+        return None
+    found = circular.squares([t.amp for t in s.terms])
+    if found is None or not found[-1].is_Rational or found[-1] == 0:
+        return None
+    *probs, norm = found
+    branches = [
+        Branch(_concat_values(v, s), _spread(p, norm), (), v)
+        for v, p in zip(kets, probs, strict=True)
+        if p != 0
+    ]
+    branches.sort(key=lambda br: sympy.default_sort_key(br.value))
+    return Distribution(tuple(branches))
+
+
+def _spread(e: Expr, scale: Expr) -> Expr:
+    """The sum ``e`` over the number ``scale``, term by term."""
+    return sympy.Add(*(x / scale for x in sympy.Add.make_args(e)))
+
+
+def _injective(v: Expr, x: sympy.Symbol) -> tuple[bool, bool]:
+    """Whether ``v`` is ``a x + c`` or ``a b^(e x + f) + c`` (integer b > 1), a and e free of x,
+    and whether a and e are then proved nonzero."""
+    dep = v.as_independent(x, as_Add=True)[1]
+    scale, core = sympy.factor(dep).as_independent(x, as_Add=False)
     if scale == 0:
-        return False
+        return False, False
     if core == x:
-        return True
+        return True, _zero_part(scale) == 1
     if core.is_Pow and core.base.is_Integer and core.base > 1:
         e = expand(core.exp)
-        return bool(e.is_polynomial(x) and sympy.degree(e, x) == 1)
-    return False
+        if e.is_polynomial(x) and sympy.degree(e, x) == 1:
+            return True, _zero_part(scale * e.coeff(x)) == 1
+    return False, False
 
 
-def _injective_distribution(s: State, norm: Expr) -> Distribution | None:
+def _injective_distribution(s: State) -> Distribution | None:
     """The distribution of a one-term ket whose registers hold injective functions of distinct
-    bound indices, every index read: one branch over those indices; None otherwise."""
+    bound indices, every index read: one branch over those indices, a function of the only
+    index allowed to degenerate to a constant; None otherwise."""
     if len(s.terms) != 1:
         return None
     t = s.terms[0]
@@ -3698,13 +4404,19 @@ def _injective_distribution(s: State, norm: Expr) -> Distribution | None:
             return None
         if mine:
             (x,) = mine
-            if not _injective(v, x):
+            fits, proved = _injective(v, x)
+            if not (fits and (proved or len(syms) == 1)):
                 return None
             used.add(x)
     if used != syms:
         return None
-    prob = real_form(_delta_tidy(tidy(_abs2(t.amp) / norm)))
-    return Distribution((Branch(_concat_values(t.kets, s), prob, t.bound, t.kets),))
+    weight = _abs2(t.amp)
+    norm = _simp(_close(weight, list(t.bound), {}))
+    if norm == 0:
+        return None
+    prob = real_form(_delta_tidy(tidy(weight / norm)))
+    value = t.kets[0] if len(t.kets) == 1 else _concat_values(t.kets, s)
+    return Distribution((Branch(value, prob, t.bound, t.kets),))
 
 
 def _interval(e: Expr, free: dict[sympy.Symbol, Bound]) -> tuple[Expr, Expr] | None:
@@ -3802,7 +4514,7 @@ def map_outcomes(d: Distribution, fn: Callable[[Expr], Expr]) -> Distribution:
         prob, free = br.prob, list(br.free)
         for b in list(free):
             if b.symbol not in value.free_symbols:
-                prob = _close(prob, [b], {})
+                prob = _close(prob, [b], {x.symbol: x.hi + 1 for x in free if x.lo == 0})
                 free.remove(b)
         prob = _delta_tidy(tidy(prob))
         if prob == 0:
@@ -3912,25 +4624,65 @@ def inline(expr: Expr) -> Expr:
         )
 
 
-def _multiplicative(w: Expr, u: sympy.Symbol) -> tuple[Expr, Expr, bool] | None:
+def _multiplicative(w: Expr, u: sympy.Symbol, size: Expr | None) -> tuple[Expr, Expr, bool] | None:
     """``(G, M, guarded)`` when ``w = Mod(u * G, M)``, or ``w`` is that below M and u
-    otherwise, G free of u."""
-    if isinstance(w, sympy.Piecewise) and len(w.args) == 2:
-        (inside, cond), (outside, rest) = w.args
-        if not (rest == sympy.true and outside == u and isinstance(cond, sympy.StrictLessThan)):
-            return None
-        if cond.args[0] != u:
-            return None
-        w = inside
-        guard = cond.args[1]
-    else:
-        guard = None
-    if not isinstance(w, sympy.Mod) or (guard is not None and not same(w.args[1], guard)):
+    otherwise, G free of u; ``size`` bounds u (exclusive)."""
+    tests = w.atoms(sympy.StrictLessThan, sympy.StrictGreaterThan)
+    guards = [c.gts for c in tests if c.lts == u and u not in c.gts.free_symbols]
+    limits = guards or [
+        c.gts for c in tests if isinstance(c.lts, sympy.Mod) and same(c.lts.args[1], c.gts)
+    ]
+    inside = _under(w, u, limits[0], True) if limits else _flat_mod(w)
+    if not isinstance(inside, sympy.Mod):
         return None
-    g = sympy.simplify(w.args[0] / u)
+    modulus = inside.args[1]
+    g = sympy.simplify(inside.args[0] / u)
     if u in g.free_symbols:
         return None
-    return g, w.args[1], guard is not None
+    if not guards:
+        return g, modulus, False
+    if not same(guards[0], modulus):
+        return None
+    if size is not None and _reaches(modulus - size, sympy.S.Zero):
+        return g, modulus, False
+    if _under(w, u, guards[0], False) != u:
+        return None
+    return g, modulus, True
+
+
+def _under(w: Expr, u: sympy.Symbol, modulus: Expr, below: bool) -> Expr:
+    """``w`` with each comparison ``u < modulus`` read as ``below``, those of a residue mod
+    ``modulus`` decided, and nested residues joined."""
+
+    def rel(c: sympy.Basic) -> sympy.Basic:
+        if not same(c.gts, modulus):
+            return c
+        v = c.lts
+        if v == u:
+            return sympy.true if below else sympy.false
+        return sympy.true if isinstance(v, sympy.Mod) and same(v.args[1], modulus) else c
+
+    def walk(e: sympy.Basic) -> sympy.Basic:
+        if not e.args:
+            return e
+        e = e.func(*map(walk, e.args))
+        if isinstance(e, (sympy.StrictLessThan, sympy.StrictGreaterThan)):
+            return rel(e)
+        return _flat_mod(e)
+
+    return cast(Expr, walk(w))
+
+
+def _flat_mod(e: Expr) -> Expr:
+    """``Mod(a Mod(b, m), m)`` as ``Mod(a b, m)`` at the top of ``e``."""
+    if not isinstance(e, sympy.Mod):
+        return e
+    v, m = e.args
+    factors = [
+        f.args[0] if isinstance(f, sympy.Mod) and same(f.args[1], m) else f
+        for f in sympy.Mul.make_args(v)
+    ]
+    return sympy.Mod(sympy.Mul(*factors), m)
 
 
 def _bit_sum(e: Expr, j: sympy.Symbol, lo: Expr, hi: Expr) -> Expr:
@@ -4003,58 +4755,736 @@ def _below(value: Expr, modulus: Expr) -> bool:
     return bool(value.is_Integer and int(value) in (0, 1))
 
 
-def _xor_mask(w: Expr, u: sympy.Symbol, j: sympy.Symbol) -> Expr | None:
-    """h when ``w = xor(u, h 2^j)`` with h free of u and j, else None."""
-    if not isinstance(w, xor) or u not in w.args:
+_Atom: TypeAlias = "tuple[int, Expr]"
+_Monomials: TypeAlias = "list[frozenset[_Atom]]"
+
+
+@dataclass
+class _Word:
+    """A register value as an xor of the whole registers ``whole`` and of ``2^t B`` for each
+    ``(t, B)`` of ``entries``, B a sum mod 2 of products of register bits."""
+
+    whole: list[int]
+    entries: list[tuple[Expr, _Monomials]]
+
+
+@dataclass(frozen=True)
+class _Flip:
+    """One ``2^(t + dt j)`` times the product of the register bits ``consts`` and, when
+    ``moving`` is ``(r, s, ds)``, bit ``s + ds j`` of register r."""
+
+    t: Expr
+    dt: int
+    consts: tuple[_Atom, ...]
+    moving: tuple[int, Expr, int] | None
+
+
+class _BitReader:
+    """Reads a loop step over the probes ``probes`` as xors of register bits; ``bits`` holds
+    the qubit count of each register, None for one that is not of qubits."""
+
+    def __init__(self, probes: Sequence[sympy.Symbol], bits: Sequence[Expr | None]) -> None:
+        self.index = {u: k for k, u in enumerate(probes)}
+        self.bits = bits
+
+    def word(self, e: Expr) -> _Word | None:
+        """``e`` as a :class:`_Word`; None outside that form."""
+        if e == 0:
+            return _Word([], [])
+        if e in self.index and not same(self.bits[self.index[e]], 1):
+            k = self.index[e]
+            return None if self.bits[k] is None else _Word([k], [])
+        if isinstance(e, xor):
+            parts = [self.word(a) for a in e.args]
+            if any(p is None for p in parts):
+                return None
+            out = _Word([], [])
+            for p in cast("list[_Word]", parts):
+                for r in p.whole:
+                    if r in out.whole:
+                        out.whole.remove(r)
+                    else:
+                        out.whole.append(r)
+                for t, b in p.entries:
+                    self._put(out, t, b)
+            return out
+        shift = sympy.S.Zero
+        rest = []
+        for f in sympy.Mul.make_args(sympy.powsimp(e)):
+            if f.is_Pow and f.base == 2:
+                shift += f.exp
+            elif f.is_Integer and int(f) > 0 and int(f) & (int(f) - 1) == 0:
+                shift += int(f).bit_length() - 1
+            else:
+                rest.append(f)
+        value = self.bit_value(sympy.Mul(*rest))
+        return None if value is None else _Word([], [(expand(shift), value)] if value else [])
+
+    @staticmethod
+    def _put(w: _Word, t: Expr, b: _Monomials) -> None:
+        for k, (at, old) in enumerate(w.entries):
+            if same(at, t):
+                joined = _mod2(old, b)
+                if joined:
+                    w.entries[k] = (at, joined)
+                else:
+                    del w.entries[k]
+                return
+        w.entries.append((t, b))
+
+    def bit_value(self, e: Expr) -> _Monomials | None:
+        """An expression with values 0 and 1 as a sum mod 2 of products of register bits."""
+        if e == 0:
+            return []
+        if e == 1:
+            return [frozenset()]
+        if e in self.index:
+            k = self.index[e]
+            return [frozenset({(k, sympy.S.Zero)})] if same(self.bits[k], 1) else None
+        if isinstance(e, bit):
+            return self.bit_at(e.args[0], e.args[1])
+        if isinstance(e, sympy.Mod) and e.args[1] == 2:
+            v, s = e.args[0], sympy.S.Zero
+            if isinstance(v, sympy.floor):
+                num, den = sympy.fraction(sympy.powsimp(v.args[0]))
+                scale = sympy.Mul(*(f for f in sympy.Mul.make_args(num) if f.is_Pow))
+                v, s = sympy.cancel(num / scale), sympy.simplify(sympy.log(den / scale, 2))
+                if not s.is_integer:
+                    return None
+            return self.bit_at(v, s)
+        if isinstance(e, xor):
+            parts = [self.bit_value(a) for a in e.args]
+            if any(p is None for p in parts):
+                return None
+            return _mod2(*cast("list[_Monomials]", parts))
+        if e.is_Mul:
+            out: _Monomials = [frozenset()]
+            for f in e.args:
+                p = self.bit_value(f)
+                if p is None:
+                    return None
+                out = _mod2([a | b for a in out for b in p])
+            return out
+        if e.is_Add and expand(1 - e) != 1 and not expand(1 - e).is_Add:
+            p = self.bit_value(expand(1 - e))
+            return None if p is None else _mod2([frozenset()], p)
         return None
-    other = w.args[1] if w.args[0] == u else w.args[0]
-    h = sympy.simplify(other / 2**j)
-    if h.free_symbols & {u, j}:
+
+    def bit_at(self, v: Expr, s: Expr) -> _Monomials | None:
+        """Bit s of ``v``."""
+        w = self.word(v)
+        if w is None:
+            return None
+        out: _Monomials = [frozenset({(r, s)}) for r in w.whole]
+        for t, b in w.entries:
+            gap = expand(s - t)
+            if gap == 0:
+                out = _mod2(out, b)
+            elif not (_reaches(gap, sympy.S.One) or _reaches(-gap, sympy.S.One)):
+                return None
+        return out
+
+
+def _mod2(*parts: _Monomials) -> _Monomials:
+    """The sum mod 2 of lists of monomials."""
+    out: _Monomials = []
+    for m in (m for p in parts for m in p):
+        if m in out:
+            out.remove(m)
+        else:
+            out.append(m)
+    return out
+
+
+def _step_of(e: Expr, j: sympy.Symbol) -> tuple[Expr, int] | None:
+    """``(a, s)`` for ``e = a + s j``, s one of 0, 1, -1 and a free of j."""
+    e = expand(e)
+    s = e.coeff(j, 1)
+    a = expand(e - s * j)
+    if s not in (0, 1, -1) or j in a.free_symbols:
         return None
-    return h
+    return a, int(s)
+
+
+def _flips(entries: Sequence[tuple[Expr, _Monomials]], j: sympy.Symbol) -> list[_Flip] | None:
+    """The bit flips of one register, each reading at most one bit whose place depends on j."""
+    out = []
+    for t, b in entries:
+        to = _step_of(t, j)
+        if to is None:
+            return None
+        for m in b:
+            consts, moving = [], []
+            for r, s in sorted(m, key=lambda a: (a[0], sympy.default_sort_key(a[1]))):
+                at = _step_of(s, j)
+                if at is None:
+                    return None
+                if at[1]:
+                    moving.append((r, *at))
+                else:
+                    consts.append((r, s))
+            if len(moving) > 1:
+                return None
+            out.append(_Flip(*to, tuple(consts), moving[0] if moving else None))
+    return out
+
+
+def _qubit_count(width: Expr | None, dim: Expr | None) -> Expr | None:
+    """The number of qubits of a register of ``width`` digits of dimension ``dim``."""
+    if width is None or dim is None:
+        return None
+    if dim == 2:
+        return width
+    if dim.is_Integer:
+        m = int(dim)
+        return width * (m.bit_length() - 1) if m & (m - 1) == 0 else None
+    return width * dim.exp if dim.is_Pow and dim.base == 2 else None
+
+
+def _span_of(a: Expr, s: int, lo: Expr, hi: Expr) -> tuple[Expr, Expr]:
+    """The least and greatest ``a + s j`` for j in ``lo..hi``."""
+    ends = [expand(a + s * x) for x in ((lo, hi) if s >= 0 else (hi, lo))]
+    return ends[0], ends[1]
+
+
+def _untouched(read: tuple[Expr, int], flip: tuple[Expr, int], lo: Expr, hi: Expr) -> bool:
+    """Whether no bit ``a + s j`` is flipped at a place ``b + t i`` with ``i < j``."""
+    (a, s), (b, t) = read, flip
+    if s == t != 0 and _reaches(s * (a - b), sympy.S.Zero):
+        return True
+    (a0, a1), (b0, b1) = _span_of(a, s, lo, hi), _span_of(b, t, lo, hi)
+    return _reaches(b0 - a1, sympy.S.One) or _reaches(a0 - b1, sympy.S.One)
+
+
+def _window(v: Expr, a: Expr, b: Expr, count: Expr, width: Expr | None) -> Expr:
+    """Bits ``a..a+count-1`` of the ``width``-bit ``v`` moved to ``b..b+count-1``."""
+    masked = _as_mask(v)
+    if masked is not None:
+        c, p, q = masked
+        bottom, top = _larger(p, a), _larger(-q, -expand(a + count))
+        if bottom is not None and top is not None:
+            if _reaches(bottom + top, sympy.S.Zero):
+                return sympy.S.Zero
+            if _reaches(-top - bottom, sympy.S.Zero):
+                return c * (2 ** expand(b - a - top) - 2 ** expand(b - a + bottom))
+    if width is not None and _reaches(expand(a + count - width), sympy.S.Zero):
+        return 2**b * (v if a == 0 else sympy.floor(v / 2**a))
+    if a == 0 and b == 1:
+        return sympy.Mod(2 * v, 2 ** expand(count + 1))
+    return 2**b * sympy.Mod(v if a == 0 else sympy.floor(v / 2**a), 2 ** expand(count))
+
+
+def _larger(x: Expr, y: Expr) -> Expr | None:
+    """The larger of ``x`` and ``y`` when their order is known."""
+    if _reaches(x - y, sympy.S.Zero):
+        return x
+    return y if _reaches(y - x, sympy.S.Zero) else None
+
+
+def _as_mask(v: Expr) -> tuple[Expr, Expr, Expr] | None:
+    """``(c, p, q)`` for ``v = c (2^q - 2^p)``, c 1 or an index over ``0..1`` in the running
+    :func:`ranged` scope."""
+    ranges = _RANGES.get() or {}
+    c: Expr = sympy.S.One
+    for x in v.free_symbols:
+        if (
+            ranges.get(x) == (sympy.S.Zero, sympy.S.One)
+            and x not in (m := expand(v / x)).free_symbols
+        ):
+            c, v = x, m
+            break
+    if v.is_Integer:
+        n = int(v)
+        low = n & -n
+        if n <= 0 or (n + low) & (n + low - 1):
+            return None
+        return c, sympy.Integer(low.bit_length() - 1), sympy.Integer((n + low).bit_length() - 1)
+    e = expand(sympy.powsimp(v))
+    p = _exponent(e)
+    if p is not None:
+        return c, p, expand(p + 1)
+    if e.is_Add and len(e.args) == 2:
+        for up, down in (e.args, e.args[::-1]):
+            q, p = _exponent(up), _exponent(-down)
+            if p is not None and q is not None and _reaches(q - p, sympy.S.Zero):
+                return c, p, q
+    return None
+
+
+def _exponent(e: Expr) -> Expr | None:
+    """k for ``e = 2^k``."""
+    total: Expr = sympy.S.Zero
+    for f in sympy.Mul.make_args(e):
+        if f.is_Pow and f.base == 2 and f.exp.is_integer:
+            total += f.exp
+        elif f.is_Rational and f > 0 and sympy.log(f, 2).is_Integer:
+            total += sympy.log(f, 2)
+        else:
+            return None
+    return expand(total)
+
+
+def _xor_masks(a: Expr, b: Expr) -> Expr:
+    """``a xor b``, evaluated for masks ``c (2^q - 2^p)`` that share c and an end."""
+    x, y = _as_mask(a), _as_mask(b)
+    if x is not None and y is not None and x[0] == y[0]:
+        (c, p, q), (_, r, s) = x, y
+        for ends in ((p, r), (q, s)) if same(q, s) or same(p, r) else ((p, s), (q, r)):
+            top = _larger(*ends)
+            others = (q, s) if ends == (p, r) else (p, r) if ends == (q, s) else None
+            if top is None or others is None or not same(*others):
+                continue
+            return c * (2**top - 2 ** expand(ends[0] + ends[1] - top))
+        if same(q, r):
+            return c * (2**s - 2**p)
+        if same(p, s):
+            return c * (2**q - 2**r)
+    return xor(a, b)
+
+
+def _ladder(v: Expr, k: Expr, lo: Expr, hi: Expr, width: Expr | None) -> Expr:
+    """:class:`xorladder` of a value of ``width`` bits, evaluated on single bits and on the
+    images of its inverse."""
+    masked = _as_mask(v)
+    if masked is not None and k in (1, -1) and same(masked[2] - masked[1], 1):
+        c, p, q = masked
+        inside = (p == lo or lo == 0 or _reaches(p - lo, sympy.S.Zero)) and _reaches(
+            hi - q, sympy.S.Zero
+        )
+        if inside:
+            return c * (2**hi - 2**p) if k == 1 else c * (2**q - 2**lo)
+    undone = _undo_ladder(v, k, lo, hi, width)
+    return xorladder(v, k, lo, hi) if undone is None else undone
+
+
+def _undo_ladder(v: Expr, k: Expr, lo: Expr, hi: Expr, width: Expr | None) -> Expr | None:
+    """u for ``v`` the value that the :class:`xorladder` maps to the ``width``-bit u."""
+    leaves = _xor_leaves(v)
+    if len(leaves) < 2:
+        return None
+    for n, u in enumerate(leaves):
+        if _xor_of(leaves[:n] + leaves[n + 1 :]) == _unladder(u, k, lo, hi, width):
+            return u
+    return None
+
+
+def _clear_ladder(leaves: Sequence[Expr], width: Expr | None) -> Expr | None:
+    """The xor of ``leaves`` with a :class:`xorladder` value and what it xors in replaced by the
+    value the ladder acts on; None without such a pair."""
+    for x in leaves:
+        if isinstance(x, xorladder):
+            v, k, lo, hi = x.args
+            added = _unladder(x, k, lo, hi, width)
+            if added in leaves:
+                rest = list(leaves)
+                rest.remove(x)
+                rest.remove(added)
+                return _xor_of([v, *rest])
+    return None
+
+
+def _clear_ladders(e: Expr, width: Expr | None) -> Expr:
+    """``e`` with every :class:`xorladder` next to its inverse removed, on ``width``-bit values."""
+    if width is None or not e.has(xorladder, xor):
+        return e
+
+    def rewrite(x: Expr) -> Expr:
+        if isinstance(x, xorladder):
+            v, k, lo, hi = x.args
+            undone = _undo_ladder(v, k, lo, hi, width)
+        else:
+            undone = _clear_ladder(_xor_leaves(x), width)
+        return x if undone is None else undone
+
+    return e.replace(lambda x: isinstance(x, (xorladder, xor)), rewrite)
+
+
+def _unladder(v: Expr, k: Expr, lo: Expr, hi: Expr, width: Expr | None) -> Expr:
+    """What :class:`xorladder` xors into the ``width``-bit value it maps to v; nan when the sign of
+    k is not known."""
+    down = _reaches(-k, sympy.S.One)
+    if not down and not _reaches(k, sympy.S.One):
+        return sympy.nan
+    size = -k if down else k
+    ends = (expand(lo + size), lo) if down else (lo, expand(lo + size))
+    return _window(v, *ends, expand(hi - lo - size), width)
+
+
+def _linear_inverse(e: Expr, u: sympy.Symbol, width: Expr) -> Callable[[Expr], Expr] | None:
+    """The inverse of ``u -> e`` on ``width``-bit values, for e built from u by
+    :class:`xorladder`, by its inverse and by xors with values free of u; None otherwise."""
+    if e == u:
+        return lambda v: v
+    if isinstance(e, xorladder):
+        inside, k, lo, hi = e.args
+        deeper = _linear_inverse(inside, u, width)
+        signed = _reaches(k, sympy.S.One) or _reaches(-k, sympy.S.One)
+        if deeper is None or not signed or not _reaches(width - hi, sympy.S.Zero):
+            return None
+        return lambda v: deeper(_xor_masks(v, _unladder(v, k, lo, hi, width)))
+    if not isinstance(e, xor):
+        return None
+    leaves = _xor_leaves(e)
+    fixed = [x for x in leaves if u not in x.free_symbols]
+    mine = [x for x in leaves if u in x.free_symbols]
+    if len(mine) == 1:
+        single = _linear_inverse(mine[0], u, width)
+        return None if single is None else lambda v: single(_xor_of([v, *fixed]))
+    if len(mine) != 2 or u not in mine:
+        return None
+    moved = mine[1] if mine[0] == u else mine[0]
+    spread = _copied_bit(moved, u, width)
+    if spread is not None:
+        return lambda v: xor(_xor_of([v, *fixed]), spread(_xor_of([v, *fixed])))
+    c, moved = moved.as_independent(u, as_Add=False)
+    c, scale = _without_powers(c)
+    if not _zero_or_one(c):
+        return None
+    ends = _ladder_window(scale * moved, u, width)
+    if ends is None:
+        return None
+    if c == 1:
+        return lambda v: _ladder(_xor_of([v, *fixed]), *ends, width)
+
+    def controlled(v: Expr) -> Expr:
+        v = _xor_of([v, *fixed])
+        return xor(v, c * xor(v, _ladder(v, *ends, width)))
+
+    return controlled
+
+
+def _ladder_window(e: Expr, u: sympy.Symbol, width: Expr) -> tuple[Expr, Expr, Expr] | None:
+    """``(k, lo, hi)`` of the :class:`xorladder` that inverts ``u -> u xor e`` on ``width``-bit
+    values, ``e`` a :func:`_window` of u."""
+    found = _window_of(e, u, width)
+    if found is None:
+        return None
+    a, b, count = found
+    k = expand(b - a)
+    up = _reaches(k, sympy.S.One)
+    if not up and not _reaches(-k, sympy.S.One):
+        return None
+    lo = a if up else b
+    hi = expand(lo + count + (k if up else -k))
+    return (k, lo, hi) if _reaches(width - hi, sympy.S.Zero) else None
+
+
+def _without_powers(c: Expr) -> tuple[Expr, Expr]:
+    """``(b, p)`` with ``c = b p`` and p the product of the powers of 2 in ``c``."""
+    powers = [f for f in sympy.Mul.make_args(c) if _exponent(f) is not None]
+    p = sympy.Mul(*powers)
+    return sympy.cancel(c / p), p
+
+
+def _zero_or_one(c: Expr) -> bool:
+    """Whether ``c`` is known to be 0 or 1 over the running :func:`ranged` scope."""
+    if c.is_Mul:
+        return all(map(_zero_or_one, c.args))
+    if c.is_Integer or isinstance(c, bit):
+        return isinstance(c, bit) or int(c) in (0, 1)
+    if isinstance(c, sympy.Mod):
+        return bool(c.args[1] == 2)
+    return (_RANGES.get() or {}).get(c) == (sympy.S.Zero, sympy.S.One)
+
+
+def _unipotent(e: Expr, u: sympy.Symbol, width: Expr) -> bool:
+    """Whether ``u -> e`` is one to one on ``width``-bit values: u xored with windows of u, all
+    moved up or all moved down, each times a factor free of u that is 0 or 1."""
+    leaves = _xor_leaves(e)
+    if leaves.count(u) != 1:
+        return False
+    signs = set()
+    for x in leaves:
+        if x == u or u not in x.free_symbols:
+            continue
+        c, moved = x.as_independent(u, as_Add=False)
+        c, scale = _without_powers(c)
+        ends = _ladder_window(scale * moved, u, width) if _zero_or_one(c) else None
+        if ends is None:
+            return False
+        signs.add(_reaches(ends[0], sympy.S.One))
+    return len(signs) == 1
+
+
+def _copied_bit(e: Expr, u: sympy.Symbol, width: Expr) -> Callable[[Expr], Expr] | None:
+    """``v -> e`` at ``u = v`` for ``e`` a mask ``c (2^q - 2^p)`` times a bit of u, or times the
+    parity of a :func:`_window` of u, that the mask leaves out."""
+    for b in e.atoms(bit, sympy.Mod):
+        m = expand(e / b)
+        if u in m.free_symbols:
+            continue
+        masked = _as_mask(m)
+        if masked is None:
+            return None
+        if isinstance(b, bit):
+            a, count = b.args[1], sympy.S.One
+            if b.args[0] != u:
+                return None
+        elif b.args[1] == 2 and isinstance(b.args[0], pop):
+            found = _window_of(b.args[0].args[0], u, width)
+            if found is None or found[1] != 0:
+                return None
+            a, _, count = found
+        else:
+            return None
+        _, p, q = masked
+        if not (_reaches(p - a - count, sympy.S.Zero) or _reaches(a - q, sympy.S.Zero)):
+            return None
+        return lambda v: (
+            m
+            * (
+                _bit_of(v, a, width)
+                if count == 1
+                else sympy.Mod(pop(_window(v, a, sympy.S.Zero, count, width)), 2)
+            )
+        )
+    return None
+
+
+def _window_of(e: Expr, u: sympy.Symbol, width: Expr) -> tuple[Expr, Expr, Expr] | None:
+    """``(a, b, count)`` for ``e`` the :func:`_window` of ``u``."""
+    b: Expr = sympy.S.Zero
+    core: Expr = sympy.S.One
+    for f in sympy.Mul.make_args(e):
+        p = _exponent(f) if u not in f.free_symbols else None
+        if p is None:
+            core *= f
+        else:
+            b += p
+    count = None
+    if isinstance(core, sympy.Mod):
+        count = _exponent(core.args[1])
+        if count is None:
+            return None
+        core = core.args[0]
+        p = _exponent(sympy.cancel(core / u))
+        if p is not None:
+            b, count, core = b + p, expand(count - p), u
+    a: Expr = sympy.S.Zero
+    if isinstance(core, sympy.floor):
+        p = _exponent(sympy.powsimp(u / core.args[0]))
+        if p is None:
+            return None
+        a, core = p, u
+    if core != u:
+        return None
+    count = expand(width - a) if count is None else count
+    return a, expand(b), count
+
+
+def _bit_of(v: Expr, s: Expr, width: Expr | None) -> Expr:
+    """Bit s of the ``width``-bit ``v``."""
+    if s == 0 and same(width, 1):
+        return v
+    masked = _as_mask(v)
+    if masked is not None:
+        c, p, q = masked
+        if _reaches(s - p, sympy.S.Zero) and _reaches(q - s, sympy.S.One):
+            return c
+        if _reaches(p - s, sympy.S.One) or _reaches(s - q, sympy.S.Zero):
+            return sympy.S.Zero
+    return bit(v, s)
+
+
+def _split_ladder(k: int, flips: Sequence[_Flip], lo: Expr, hi: Expr) -> tuple[_Flip | None, int]:
+    """The flip of register k that reads bits it flipped before, moving in step with them, and
+    how many there are."""
+    carry = [
+        f
+        for f in flips
+        if f.moving is not None
+        and f.moving[0] == k
+        and not _untouched(f.moving[1:], (f.t, f.dt), lo, hi)
+    ]
+    if not carry:
+        return None, 0
+    f = carry[0]
+    _, a, s = cast("tuple[int, Expr, int]", f.moving)
+    if f.consts or s != f.dt or not _reaches(s * (f.t - a), sympy.S.One):
+        return None, len(carry)
+    return f, len(carry)
+
+
+@dataclass
+class _FlipPlan:
+    """The closed form of the flips of one register: those ``inside`` are xored in before the
+    ladder ``(k, low, high)``, those ``outside`` after it."""
+
+    inside: list[_Flip]
+    outside: list[_Flip]
+    ladder: tuple[Expr, Expr, Expr] | None
+
+
+def _plan_flips(
+    flips: dict[int, list[_Flip]], bits: Sequence[Expr | None], lo: Expr, hi: Expr
+) -> dict[int, _FlipPlan]:
+    """The plan of each register for j over ``lo..hi``; raises unless every bit is read before
+    any flip reaches it, or is carried by the only ladder of its register."""
+    out = {}
+    for k, mine in flips.items():
+        chain, count = _split_ladder(k, mine, lo, hi)
+        if count > 1 or (count and chain is None):
+            raise PathSumError(
+                f"register {k} reads bits it changed earlier in the loop, with no closed form"
+            )
+        plan = _FlipPlan([], [], None)
+        for f in mine:
+            reads = [(r, (s, 0)) for r, s in f.consts]
+            if f.moving is not None and f is not chain:
+                reads.append((f.moving[0], f.moving[1:]))
+            for r, at in reads:
+                if any(not _untouched(at, (g.t, g.dt), lo, hi) for g in flips.get(r, ())):
+                    raise PathSumError(
+                        f"register {k} reads bits of register {r} the loop changed earlier"
+                    )
+            if chain is None:
+                plan.inside.append(f)
+        if chain is not None:
+            _, a, s = cast("tuple[int, Expr, int]", chain.moving)
+            for f in mine:
+                if f is chain:
+                    continue
+                if _untouched((a, s), (f.t, f.dt), lo, hi):
+                    plan.outside.append(f)
+                elif f.dt == s and _reaches(s * (f.t - a), sympy.S.One):
+                    plan.inside.append(f)
+                else:
+                    raise PathSumError(
+                        f"register {k} reads bits it changed earlier in the loop, with no "
+                        "closed form"
+                    )
+            (a0, a1), (t0, t1) = _span_of(a, s, lo, hi), _span_of(chain.t, s, lo, hi)
+            low, high = (a0, t1) if s == 1 else (t0, a1)
+            high = expand(high + 1)
+            if _reaches(high - cast(Expr, bits[k]), sympy.S.Zero):
+                high = cast(Expr, bits[k])
+            plan.ladder = expand(chain.t - a), low, high
+        for f in mine:
+            if f.moving is not None and f.dt and f.dt != f.moving[2]:
+                raise PathSumError(f"register {k} takes bits in reversed order in the loop")
+        out[k] = plan
+    return out
+
+
+def _flips_fit(
+    flips: dict[int, list[_Flip]], bits: Sequence[Expr | None], lo: Expr, hi: Expr
+) -> bool:
+    """Whether every place flipped or read for j over ``lo..hi`` is known to lie in its
+    register."""
+    for k, mine in flips.items():
+        for f in mine:
+            low, high = _span_of(f.t, f.dt, lo, hi)
+            reads = [s for _, s in f.consts]
+            if f.moving is not None:
+                reads.append(_span_of(*f.moving[1:], lo, hi)[0])
+            if not all(_reaches(x, sympy.S.Zero) for x in (low, *reads)):
+                return False
+            if not _reaches(cast(Expr, bits[k]) - high, sympy.S.One):
+                return False
+    return True
+
+
+def _flipped(
+    f: _Flip, kets: Sequence[Expr], bits: Sequence[Expr | None], lo: Expr, hi: Expr
+) -> Expr:
+    """The xor of the flips ``f`` over ``j = lo..hi`` with the registers at ``kets``."""
+    count = expand(hi - lo + 1)
+    low, high = _span_of(f.t, f.dt, lo, hi)
+    c = sympy.Mul(*(_bit_of(kets[r], s, bits[r]) for r, s in f.consts))
+    if f.moving is None:
+        return c * (2 ** expand(high + 1) - 2**low if f.dt else sympy.Mod(count, 2) * 2**low)
+    r, a, s = f.moving
+    start = _span_of(a, s, lo, hi)[0]
+    if f.dt:
+        return c * _window(kets[r], start, low, count, bits[r])
+    return c * 2**low * sympy.Mod(pop(_window(kets[r], start, sympy.S.Zero, count, bits[r])), 2)
+
+
+def _flips_of(reader: _BitReader, k: int, w: Expr, j: sympy.Symbol) -> list[_Flip] | None:
+    """The bit flips that take register k to ``w``; None outside that form."""
+    if same(reader.bits[k], 1):
+        value = reader.bit_value(w)
+        own = frozenset({(k, sympy.S.Zero)})
+        if value is None or own not in value:
+            return None
+        rest = [m for m in value if m != own]
+        return _flips([(sympy.S.Zero, rest)] if rest else [], j)
+    word = reader.word(w)
+    return None if word is None or word.whole != [k] else _flips(word.entries, j)
 
 
 def fold(
-    cur: State, step: State, probes: Sequence[sympy.Symbol], j: sympy.Symbol, lo: Expr, hi: Expr
+    cur: State,
+    step: State,
+    probes: Sequence[sympy.Symbol],
+    j: sympy.Symbol,
+    lo: Expr,
+    hi: Expr,
+    inner: bool = False,
 ) -> State:
     """``cur`` after ``step`` for ``j = lo..hi``; ``step`` is one iteration on the probe basis
-    state ``|probes>``. Registers must stay fixed or update as ``y -> y G(j) mod M`` or
-    ``y -> y xor h 2^j`` with h a one-qubit register."""
+    state ``|probes>``. Registers must stay fixed, update as ``y -> y G(j) mod M``, or have
+    bits flipped by products of register bits at places ``a``, ``a + j`` or ``a - j``;
+    ``inner`` marks a part of a range already checked."""
     if step.bra or len(step.terms) != 1 or step.terms[0].bound or not _same_layout(cur, step):
         raise PathSumError("a symbolic loop step must map basis states to basis states")
     t = step.terms[0]
+    bits = [_qubit_count(w, d) for w, d in zip(cur.widths, cur.dims, strict=True)]
+    reader = _BitReader(probes, bits)
     updates: dict[int, tuple[Expr, Expr, bool]] = {}
-    masks: dict[int, Expr] = {}
+    flips: dict[int, list[_Flip]] = {}
     for k, (u, w) in enumerate(zip(probes, t.kets, strict=True)):
         w = inline(w)
         if w == u:
             continue
-        h = _xor_mask(w, u, j)
-        if h is not None and h in probes:
-            r = probes.index(h)
-            if same(cur.widths[r], 1) and same(cur.dims[r], TWO):
-                masks[k] = h
-                continue
-        found = _multiplicative(w, u)
-        if found is None:
+        found = _flips_of(reader, k, w, j)
+        if found is not None:
+            if found:
+                flips[k] = found
+            continue
+        size = None if cur.widths[k] is None else cur.levels(k)
+        product = _multiplicative(w, u, size)
+        if product is None:
             raise PathSumError(
-                f"register {k} does not update as y -> y*G mod M or y -> y xor h*2^j in the loop"
+                f"register {k} does not update as y -> y*G mod M or by bit flips "
+                "y -> y xor h*2^j or bit(y, j)*2^(j+k) in the loop"
             )
-        updates[k] = found
-    moving = {probes[k] for k in (*updates, *masks)}
-    if any(g.free_symbols & moving for g, _, _ in updates.values()) or set(masks.values()) & moving:
+        updates[k] = product
+    moving = {probes[k] for k in (*updates, *flips)}
+    scaled = {probes[k] for k in updates}
+    if any(g.free_symbols & moving for g, _, _ in updates.values()) or any(
+        probes[r] in scaled
+        for fs in flips.values()
+        for f in fs
+        for r in (*(r for r, _ in f.consts), *((f.moving[0],) if f.moving else ()))
+    ):
         raise PathSumError("loop updates of different registers depend on each other")
     amp = inline(t.amp)
     if amp.free_symbols & moving:
         raise PathSumError("the loop phase depends on a register the loop changes")
+    if (updates or amp != 1 or any(f.moving is None for fs in flips.values() for f in fs)) and not (
+        inner or _reaches(expand(hi - lo + 1), sympy.S.Zero)
+    ):
+        raise PathSumError(
+            f"the range {lo}..={hi} may have a negative length; bound its symbols with assume"
+        )
+    plans = _plan_flips(flips, bits, lo, hi)
+    if not inner and not _flips_fit(flips, bits, lo, hi):
+        raise PathSumError("the loop flips or reads a bit not known to lie in its register")
     terms = []
     for term in cur.terms:
         fixed = {
-            probes[k]: v for k, v in enumerate(term.kets) if k not in updates and k not in masks
+            probes[k]: v for k, v in enumerate(term.kets) if k not in updates and k not in flips
         }
         kets = list(term.kets)
-        for k, h in masks.items():
-            kets[k] = xor(term.kets[k], h.xreplace(fixed) * (2 ** expand(hi + 1) - 2**lo))
+        with ranged({b.symbol: (b.lo, b.hi) for b in term.bound}):
+            for k, plan in plans.items():
+                for f in plan.inside:
+                    kets[k] = _xor_masks(kets[k], _flipped(f, term.kets, bits, lo, hi))
+                if plan.ladder is not None:
+                    kets[k] = _ladder(kets[k], *plan.ladder, bits[k])
+                for f in plan.outside:
+                    kets[k] = _xor_masks(kets[k], _flipped(f, term.kets, bits, lo, hi))
         for k, (g, modulus, guarded) in updates.items():
             below = _below(term.kets[k], modulus)
             if not (below or guarded):

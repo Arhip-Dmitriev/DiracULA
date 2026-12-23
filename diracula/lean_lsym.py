@@ -21,8 +21,10 @@ An atom is ``(id, f, ks, dp, args)``, each argument ``(IPoly, DMon)``; a term is
 
 from __future__ import annotations
 
+import itertools
 from collections.abc import Callable, Sequence
 from fractions import Fraction
+from functools import lru_cache
 from typing import Any
 
 from diracula import lean_sym as Y
@@ -1702,6 +1704,14 @@ def canon_a(fl: Sequence[int], pw: Sequence[tuple[Y.DMon, Y.DMon]], t: ATm) -> A
 
 
 def norm_a(fl: Sequence[int], pw: Sequence[tuple[Y.DMon, Y.DMon]], r: int, t: ATm) -> ATm | None:
+    """``normA``."""
+    return _norm_a(tuple(fl), tuple(pw), r, t)
+
+
+@lru_cache(maxsize=1 << 16)
+def _norm_a(
+    fl: tuple[int, ...], pw: tuple[tuple[Y.DMon, Y.DMon], ...], r: int, t: ATm
+) -> ATm | None:
     for _ in range(r):
         t2 = canon_a(fl, pw, a_elim_all(pw, len(t[1]) + 1, t))
         if t2 is None:
@@ -2060,3 +2070,335 @@ def gauss_a(e: Sequence[ATm]) -> list[ATm]:
         g = gauss_one(t)
         out += [t] if g is None else g
     return out
+
+
+# repeated digits and powers
+
+Width = tuple[Y.DMon, Y.DMon, Y.DMon]
+
+
+def below(t: ATm, u: int, d: Y.DMon) -> bool:
+    """``below``."""
+    i = ids(t[2])
+    names = [x for x, _ in t[1]]
+    if is_red(t[2], u, d) and wf_a(t[2]) and len(i) == len(set(i)):
+        return True
+    return (u, d) in t[1] and len(names) == len(set(names)) and u not in i
+
+
+def dif(t: ATm, d: Y.DMon, a: Y.IPoly) -> bool:
+    """``dif``."""
+    if len(a) == 1 and len(a[0][0]) == 1:
+        return a[0][1] in (1, -1) and below(t, a[0][0][0], d)
+    if len(a) != 2 or len(a[1][0]) != 1 or (a[0][1], a[1][1]) not in ((1, -1), (-1, 1)):
+        return False
+    if a[0][0] == ():
+        return below(t, a[1][0][0], d)
+    return len(a[0][0]) == 1 and below(t, a[0][0][0], d) and below(t, a[1][0][0], d)
+
+
+def sub_del(
+    t: ATm,
+    pre: Sequence[Y.Fac],
+    post: Sequence[Y.Fac],
+    o: Sequence[tuple[bool, tuple[Y.Fac, ...]]],
+) -> list[ATm]:
+    """``subDel``."""
+    c = t[0]
+    return [
+        ((-c[0], *c[1:]) if neg else c, t[1], t[2], (*pre, *fs, *post), t[4], t[5]) for neg, fs in o
+    ]
+
+
+def rep_at(
+    pw: Sequence[tuple[Y.DMon, Y.DMon]],
+    t: ATm,
+    pre: Sequence[Y.Fac],
+    f: Y.Fac,
+    post: Sequence[Y.Fac],
+) -> list[ATm] | None:
+    """``repAt``."""
+    for c in Y.fac_vars(f):
+        b = find_at(t[2], c)
+        if b is None or b[1] != 4 or len(b[3]) != 2:
+            continue
+        d, n = b[3]
+        if n != f[0] or (d, n) not in pw or d[0] == 0 or any(c not in m for m, _ in f[1]):
+            continue
+        a = tuple((m[: m.index(c)] + m[m.index(c) + 1 :], q) for m, q in f[1])
+        i = ids(t[2])
+        if dif(t, d, a) and wf_a(t[2]) and len(i) == len(set(i)):
+            one: Y.Fac = (n, Y.ip_c(1))
+            return sub_del(
+                t, pre, post, [(False, ((d, a),)), (False, (one,)), (True, ((d, a), one))]
+            )
+    return None
+
+
+def pow_ix(t: ATm, x: int, d: Y.DMon, w: Y.DMon) -> int | None:
+    """``powIx``."""
+    b = find_at(t[2], x)
+    if b is None or b[1] != 7 or len(b[4]) != 1 or not (b[3] == (d,) or (b[3], d) == ((), TWO)):
+        return None
+    p, z = b[4][0]
+    if z == ZM and len(p) == 1 and p[0][1] == 1 and len(p[0][0]) == 1:
+        j = p[0][0][0]
+        return j if below(t, j, w) else None
+    return None
+
+
+def pow_at(
+    wd: Sequence[Width],
+    t: ATm,
+    pre: Sequence[Y.Fac],
+    f: Y.Fac,
+    post: Sequence[Y.Fac],
+) -> list[ATm] | None:
+    """``powAt``."""
+    p, i = f[1], ids(t[2])
+    if (
+        len(p) != 2
+        or len(p[0][0]) != 1
+        or len(p[1][0]) != 1
+        or (p[0][1], p[1][1]) not in ((1, -1), (-1, 1))
+        or not wf_a(t[2])
+        or len(i) != len(set(i))
+    ):
+        return None
+    for d, n, w in wd:
+        j, k = pow_ix(t, p[0][0][0], d, w), pow_ix(t, p[1][0][0], d, w)
+        if j is not None and k is not None and n == f[0] and w[0] != 0:
+            e = Y.ip_add(Y.ip_v(j), Y.ip_smul(-1, Y.ip_v(k)))
+            return sub_del(t, pre, post, [(False, ((w, e),))])
+    return None
+
+
+def rep_one(pw: Sequence[tuple[Y.DMon, Y.DMon]], wd: Sequence[Width], t: ATm) -> list[ATm] | None:
+    """``repOne``."""
+    for pre, f, post in Y._splits(t[3]):
+        r = rep_at(pw, t, pre, f, post)
+        if r is not None:
+            return r
+    for pre, f, post in Y._splits(t[3]):
+        r = pow_at(wd, t, pre, f, post)
+        if r is not None:
+            return r
+    return None
+
+
+def rep_a(
+    pw: Sequence[tuple[Y.DMon, Y.DMon]], wd: Sequence[Width], k: int, e: Sequence[ATm]
+) -> list[ATm]:
+    """``repA``."""
+    out = list(e)
+    for _ in range(k):
+        out = [s for t in out for s in (rep_one(pw, wd, t) or [t])]
+    return out
+
+
+# digit-local terms
+
+Cyc = dict[int, Fraction]
+Env = dict[int, int]
+Base = tuple[int, Cyc, Cyc]
+Signed = tuple[ATm, tuple[int, ...]]
+
+
+def cy_add(a: Cyc, b: Cyc) -> Cyc:
+    """``cyAdd``."""
+    out = dict(a)
+    for j, q in b.items():
+        out[j] = out.get(j, Fraction(0)) + q
+    return out
+
+
+def cy_mul(m: int, a: Cyc, b: Cyc) -> Cyc:
+    """``cyMul``."""
+    out: Cyc = {}
+    for i, p in a.items():
+        for j, q in b.items():
+            out[(i + j) % m] = out.get((i + j) % m, Fraction(0)) + p * q
+    return out
+
+
+def cy_pow(m: int, a: Cyc, k: int) -> Cyc:
+    """``cyPow``."""
+    out: Cyc = {0: Fraction(1)}
+    for _ in range(k):
+        out = cy_mul(m, out, a)
+    return out
+
+
+def primes(m: int) -> list[int]:
+    """The primes that divide ``m``."""
+    return [p for p in range(2, m + 1) if m % p == 0 and all(p % q for q in range(2, p))]
+
+
+def cy_red(m: int, a: Cyc) -> Cyc:
+    """The zero-free form of ``a`` after ``cyRed`` for each prime of ``m``."""
+    for p in primes(m):
+        pa = 1
+        while m % (pa * p) == 0:
+            pa *= p
+        inv = next(t for t in range(pa) if m // pa * t % pa == 1 % pa)
+        out: Cyc = {}
+        for j, q in a.items():
+            if j * inv % pa >= pa // p * (p - 1):
+                for i in range(1, p):
+                    k = (j + i * (m // p)) % m
+                    out[k] = out.get(k, Fraction(0)) - q
+            else:
+                out[j] = out.get(j, Fraction(0)) + q
+        a = out
+    return {j: q for j, q in sorted(a.items()) if q}
+
+
+def word_at(d: int, e: Env, s: Env, p: Y.IPoly) -> int | None:
+    """``wP``."""
+    if not p:
+        return 0
+    if len(p) != 1:
+        return None
+    m, c = p[0]
+    if m == ():
+        return d - 1 if c == -1 else None
+    return e.get(m[0]) if len(m) == 1 and c == 1 and m[0] not in s else None
+
+
+def table_at(d: int, n: Y.DMon, l: Sequence[Atom], env: Env) -> tuple[Env, Env] | None:
+    """``tabS``."""
+    e, s, dd = dict(env), dict[int, int](), (d, ())
+    for i, f, ks, dp, args in l:
+        ws = [word_at(d, e, s, p) if m == n else None for p, m in args]
+        if ks or None in ws:
+            return None
+        if f == 6 and dp == (dd, n) and len(ws) == 1:
+            s[i] = ws[0] or 0
+        elif f == 0 and dp == (dd, n) and len(ws) == 2:
+            s[i] = (ws[0] or 0) * (ws[1] or 0)
+        elif f == 4 and dp == (dd, n) and i not in s:
+            e[i] = 1
+        elif f == 1 and d == 2 and len(ws) == 2 and i not in s:
+            e[i] = ((ws[0] or 0) + (ws[1] or 0)) % 2
+        else:
+            return None
+    return e, s
+
+
+def lin_at(s: Env, p: Y.IPoly) -> int | None:
+    """``linS``."""
+    if any(len(m) != 1 or m[0] not in s for m, _ in p):
+        return None
+    return sum(c * s[m[0]] for m, c in p)
+
+
+def split_words(p: Y.IPoly) -> tuple[Y.IPoly, Y.IPoly] | None:
+    """``spl``."""
+    cs = tuple(c for _, c in p)
+    if len(p) == 1 and len(p[0][0]) == 1 and cs[0] in (1, -1):
+        return Y.ip_v(p[0][0][0]), ()
+    if len(p) != 2 or len(p[1][0]) != 1:
+        return None
+    if len(p[0][0]) == 1 and cs in ((1, -1), (-1, 1)):
+        return Y.ip_v(p[0][0][0]), Y.ip_v(p[1][0][0])
+    if p[0][0] == () and cs in ((1, 1), (-1, -1)):
+        return Y.ip_v(p[1][0][0]), Y.ip_c(-1)
+    return None
+
+
+def local_body(
+    m: int, d: int, n: Y.DMon, bases: Sequence[Base], t: ATm, env: Env, signs: list[int]
+) -> Cyc | None:
+    """``bodyS``, the signs of the counts among the deltas collected in ``signs``."""
+    got = table_at(d, n, t[2], env)
+    if got is None:
+        return None
+    e, s = got
+    out: Cyc = {0: Fraction(1)}
+    for k, poly, table in t[5]:
+        inner = table_at(d, n, table, env)
+        x = None if inner is None else lin_at(inner[1], poly)
+        base = next((b for b in bases if b[0] == k), None)
+        if x is None or base is None or k >= FB:
+            return None
+        out = cy_mul(m, cy_pow(m, base[1] if x >= 0 else base[2], abs(x)), out)
+    holds = True
+    for i, (md, poly) in enumerate(t[3]):
+        uv = split_words(poly)
+        a, b = (None, None) if uv is None else (word_at(d, e, s, w) for w in uv)
+        if md != n:
+            return None
+        if a is not None and b is not None:
+            holds = holds and a == b
+            continue
+        x = lin_at(s, poly)
+        if x is None or abs(x) >= d or x * signs[i] < 0:
+            return None
+        signs[i] = signs[i] or (x > 0) - (x < 0)
+        holds = holds and x == 0
+    turn = 0
+    for md, poly in t[4]:
+        x = lin_at(s, poly)
+        if x is None or md[1] or not md[0] or m % md[0]:
+            return None
+        turn += x * (m // md[0])
+    return {(j + turn) % m: q for j, q in out.items()} if holds else {}
+
+
+def local_at(
+    m: int, d: int, ix: int, n: Y.DMon, bases: Sequence[Base], t: ATm, env: Env, signs: list[int]
+) -> Cyc | None:
+    """``locT``."""
+    out: Cyc = {}
+    names = [x for x, _ in t[1]]
+    for ys in itertools.product(range(d), repeat=len(names)):
+        r = local_body(m, d, n, bases, t, {**env, **dict(zip(names, ys, strict=True))}, signs)
+        if r is None:
+            return None
+        out = cy_add(out, r)
+    sq = t[0][2]
+    h = (sq[ix] if ix < len(sq) else 0) // 2
+    return cy_red(m, {j: q * Fraction(d) ** h for j, q in out.items()})
+
+
+def is_count(t: ATm, f: Y.Fac) -> bool:
+    """Whether a delta reads digit sums."""
+    sums = {a[0] for a in t[2] if a[1] in (0, 6)}
+    return bool(f[1]) and all(len(m) == 1 and m[0] in sums for m, _ in f[1])
+
+
+def local_zero(
+    m: int, d: int, ix: int, bases: Sequence[Base], nf: Sequence[ATm]
+) -> tuple[list[int], list[tuple[Signed, Signed]]] | None:
+    """The free variables and the pairs of terms that ``locZero`` cancels; None when some term
+    is left."""
+    n: Y.DMon = (1, (0,) * ix + (1,))
+    free: set[int] = set()
+    for t in nf:
+        inner = {a[0] for a in t[2]} | {a[0] for p in t[5] for a in p[2]} | {x for x, _ in t[1]}
+        free |= set(rvs(t)) - inner
+        if any(s != n for _, s in t[1]):
+            return None
+    names = sorted(free)
+    seen: dict[Any, list[tuple[Signed, Fraction]]] = {}
+    for t in nf:
+        signs = [0] * len(t[3])
+        vals = []
+        for ys in itertools.product(range(d), repeat=len(names)):
+            r = local_at(m, d, ix, n, bases, t, dict(zip(names, ys, strict=True)), signs)
+            if r is None:
+                return None
+            vals.append(tuple(r.items()))
+        signs = [s or int(is_count(t, f)) for s, f in zip(signs, t[3], strict=True)]
+        c = t[0]
+        sq = Y.trim(tuple(a % 2 if i == ix else a for i, a in enumerate(c[2])))
+        seen.setdefault((c[1], sq, *c[3:], tuple(vals)), []).append(((t, tuple(signs)), c[0]))
+    pairs = []
+    for ts in seen.values():
+        while ts:
+            t1, q = ts.pop()
+            i = next((i for i, (_, r) in enumerate(ts) if q + r == 0), None)
+            if i is None:
+                return None
+            pairs.append((t1, ts.pop(i)[0]))
+    return names, pairs

@@ -5055,9 +5055,11 @@ def _integer_parts(u: Expr, m: Expr) -> Iterator[tuple[Expr, Expr]]:
     """``(w, u - m w)`` with w the sum of the terms of ``u / m`` that are integers, plainly
     and with a dividend a of each :func:`divisible` fact b | a read as ``b q``."""
     yield sympy.S.Zero, u
-    for a, d in [(None, None), *_DIVISIBLE.get()]:
-        q = _quotient_symbol(a, d) if a is not None else None
-        to, back = ({a: d * q}, {q: a / d}) if a is not None else ({}, {})
+    readings: list[tuple[dict[Expr, Expr], dict[Expr, Expr]]] = [({}, {})]
+    for a, d in _DIVISIBLE.get():
+        q = _quotient_symbol(a, d)
+        readings.append(({a: d * q}, {q: a / d}))
+    for to, back in readings:
         terms = sympy.Add.make_args(expand(sympy.sympify(u).subs(to) / m))
         whole = sympy.Add(*(t for t in terms if t.is_integer))
         if whole == 0:

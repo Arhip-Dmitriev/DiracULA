@@ -26,11 +26,12 @@ from __future__ import annotations
 
 import itertools
 import math
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from functools import lru_cache
 from typing import Any, TypeAlias
 
 import sympy  # type: ignore[import-untyped]  # sympy ships no py.typed marker
+from sympy.polys.euclidtools import dup_invert  # type: ignore[import-untyped]
 
 Expr: TypeAlias = sympy.Expr
 Angle: TypeAlias = "tuple[tuple[Expr, Any], ...]"
@@ -44,6 +45,7 @@ _MIDDLE = 100
 _SHIFTED = 40
 _LONG = 8
 _SIGNS = 4
+_KEPT = 256
 
 
 class _OutsideError(Exception):
@@ -56,6 +58,13 @@ def _cyclotomic(n: int) -> tuple[int, ...]:
     x = sympy.Symbol("x")
     poly = sympy.Poly(sympy.cyclotomic_poly(n, x), x)
     return tuple(int(c) for c in reversed(poly.all_coeffs()))
+
+
+@lru_cache(maxsize=64)
+def _low(n: int) -> list[tuple[int, int]]:
+    """``(k, c)`` per nonzero coefficient below the leading one of the n-th cyclotomic
+    polynomial."""
+    return [(k, c) for k, c in enumerate(_cyclotomic(n)[:-1]) if c]
 
 
 @lru_cache(maxsize=1)
@@ -141,15 +150,17 @@ class Field:
 
     def __init__(self, exprs: Iterable[Expr]) -> None:
         orders = {4}
-        for e in exprs:
-            for a in e.atoms(sympy.sin, sympy.cos, sympy.exp, sympy.Pow):
-                orders.add(_root_order(a))
+        for x in _parts(exprs):
+            if x in _READ:
+                orders.add(_READ[x][0])
+            elif isinstance(x, (sympy.sin, sympy.cos, sympy.exp, sympy.Pow)):
+                orders.add(_root_order(x))
         self.n = math.lcm(*orders)
         poly = _cyclotomic(self.n) if self.n <= 8 * _MAX_DEGREE else ()
         self.degree = len(poly) - 1
         if not 0 < self.degree <= _MAX_DEGREE:
             raise _OutsideError
-        self.low = [(k, c) for k, c in enumerate(poly[:-1]) if c]
+        self.low = _low(self.n)
         self.atoms: dict[Expr, Value] = {}
 
     def reduced(self, v: Vector) -> Vector:
@@ -236,12 +247,54 @@ class Field:
             out[-k % self.n] += c
         return self.reduced(out)
 
+    def lifted(self, n: int, a: Value) -> Value:
+        """The value ``a`` of a field of order ``n``, a divisor of this order."""
+        step = self.n // n
+        if step == 1:
+            return a
+        out = {}
+        for key, v in a.items():
+            wide = [QQ(0)] * self.n
+            wide[: step * len(v) : step] = v
+            out[key] = self.reduced(wide)
+        return out
+
+    def inverse(self, a: Value) -> Value:
+        """``1/a`` for a nonzero number ``a`` with one square root outside the field."""
+        if len(a) != 1:
+            raise _OutsideError
+        (((angle, m), v),) = a.items()
+        if angle:
+            raise _OutsideError
+        dense = [c / 1 for c in reversed(v)]
+        while not dense[0]:
+            del dense[0]
+        modulus = [QQ(c) for c in reversed(_cyclotomic(self.n))]
+        out = list(reversed(dup_invert(dense, modulus, QQ)))
+        return {((), m): [c / m for c in out + [QQ(0)] * (self.degree - len(out))]}
+
+    def polar(self, a: Value) -> Expr | None:
+        """``c sqrt(m) e^(2 pi i q)``, c and q rational, for a number of that form."""
+        if len(a) != 1:
+            return None
+        (((angle, m), v),) = a.items()
+        if angle:
+            return None
+        for k in range(self.n):
+            w = self.times(v, self.root(QQ(-k, self.n)))
+            if not any(w[1:]) and w[0] > 0:
+                turn = sympy.Rational(k if 2 * k <= self.n else k - self.n, self.n)
+                scale = sympy.Rational(int(w[0].numerator), int(w[0].denominator))
+                return scale * sympy.sqrt(m) * sympy.exp(2 * sympy.pi * sympy.I * turn)
+        return None
+
     def read(self, e: Expr) -> Value:
         """The value of ``e``; raises outside the form."""
         if e.is_Rational:
             return self.number(QQ(int(e.p), int(e.q)))
         if e.is_Add:
-            return self.add(map(self.read, e.args))
+            known = _READ.get(e)
+            return self.add(map(self.read, e.args)) if known is None else self.lifted(*known)
         if e.is_Mul:
             out = self.number(1)
             for f in sorted(map(self.read, e.args), key=len):
@@ -319,6 +372,14 @@ class Field:
 
     # writing back
 
+    def keep(self, e: Expr, a: Value) -> Expr:
+        """``e``, a long sum recorded with its value ``a``."""
+        if long(e):
+            if len(_READ) >= _KEPT:
+                _READ.clear()
+            _READ[e] = self.n, a
+        return e
+
     def write(self, a: Value) -> Expr:
         """``a`` in cosines and sines of its angles."""
         numbers: dict[Angle, dict[int, Vector]] = {}
@@ -372,22 +433,27 @@ class Field:
         least order whose field holds it."""
         if not any(v):
             return sympy.S.Zero
-        n, x = self.n, v
-        for p in sorted(sympy.primefactors(self.n), reverse=True):
-            while n % p == 0:
-                smaller = _descend(x, n, int(p))
-                if smaller is None:
-                    break
-                n, x = n // int(p), smaller
-        cosines = _cosines(x, n)
-        return sympy.Add(
-            *(
-                sympy.Rational(int(c.numerator), int(c.denominator))
-                * sympy.cos(sympy.Rational(2 * k, n) * sympy.pi)
-                for k, c in enumerate(cosines)
-                if c
-            )
+        return _write_real(tuple(v), self.n)
+
+
+@lru_cache(maxsize=4096)
+def _write_real(v: tuple[Any, ...], n: int) -> Expr:
+    """:meth:`Field.write_real` of an element of the n-th field."""
+    x = list(v)
+    for p in sorted(map(int, sympy.primefactors(n)), reverse=True):
+        while n % p == 0:
+            smaller = _descend(x, n, p)
+            if smaller is None:
+                break
+            n, x = n // p, smaller
+    return sympy.Add(
+        *(
+            sympy.Rational(int(c.numerator), int(c.denominator))
+            * sympy.cos(sympy.Rational(2 * k, n) * sympy.pi)
+            for k, c in enumerate(_cosines(x, n))
+            if c
         )
+    )
 
 
 def _join_angles(a: Angle, b: Angle) -> Angle:
@@ -407,23 +473,21 @@ def _spread(total: Expr, factor: Expr) -> Expr:
 
 def _reduce(v: Vector, n: int) -> Vector:
     """``sum_k v[k] z^k``, z a primitive n-th root of unity, over the powers below the degree."""
-    poly = _cyclotomic(n)
-    d = len(poly) - 1
+    low = _low(n)
+    d = len(_cyclotomic(n)) - 1
     v = v + [QQ(0)] * (d - len(v))
     for k in range(len(v) - 1, d - 1, -1):
         c = v[k]
         if c:
-            for i in range(d + 1):
-                v[k - d + i] -= c * poly[i]
+            for i, x in low:
+                v[k - d + i] -= c * x
     return v[:d]
 
 
 def _descend(v: Vector, n: int, p: int) -> Vector | None:
-    """The element ``v`` of the n-th field over the (n/p)-th field; None when it lies outside,
-    by comparison with its mean over the automorphisms that fix the smaller field."""
+    """The reduced element ``v`` of the n-th field over the (n/p)-th field; None when it lies
+    outside, by comparison with its mean over the automorphisms that fix the smaller field."""
     small = n // p
-    if small < 1:
-        return None
     mean = [QQ(0)] * small
     if small % p == 0:
         for k, c in enumerate(v):
@@ -437,7 +501,7 @@ def _descend(v: Vector, n: int, p: int) -> Vector | None:
     lifted = [QQ(0)] * n
     for k, c in enumerate(mean):
         lifted[k * p] += c
-    if _reduce(lifted, n) != _reduce(list(v), n):
+    if _reduce(lifted, n) != v:
         return None
     return _reduce(mean, small)
 
@@ -465,6 +529,18 @@ def _cosines(v: Vector, n: int) -> Vector:
             if at != k:
                 out[at] -= c * poly[i]
     return out[:h]
+
+
+def _parts(exprs: Iterable[Expr]) -> Iterator[Expr]:
+    """The distinct subexpressions of ``exprs``, those inside a member of ``_READ`` left out."""
+    stack, seen = list(exprs), set()
+    while stack:
+        x = stack.pop()
+        if x not in seen:
+            seen.add(x)
+            yield x
+            if x not in _READ:
+                stack.extend(x.args)
 
 
 def heavy(*exprs: Expr, limit: int = _HEAVY) -> bool:
@@ -519,7 +595,9 @@ def fits(e: Expr) -> bool:
     wave = sign = False
     while stack:
         x = stack.pop()
-        if x.is_Add or x.is_Mul or (x.is_Pow and x.exp.is_Rational):
+        if x in _READ:
+            wave = True
+        elif x.is_Add or x.is_Mul or (x.is_Pow and x.exp.is_Rational):
             stack.extend(x.args if not x.is_Pow else x.args[:1])
         elif isinstance(x, (sympy.sin, sympy.cos, sympy.exp)):
             wave = True
@@ -536,7 +614,7 @@ def _is_sign(e: Expr) -> bool:
 
 def signs(e: Expr) -> list[Expr]:
     """The factors ``(-1)^m`` of ``e``, m not a number."""
-    return [x for x in e.atoms(sympy.Pow) if _is_sign(x)]
+    return [x for x in _parts([e]) if _is_sign(x)]
 
 
 def _split_signs(e: Expr) -> Expr | None:
@@ -576,12 +654,14 @@ def _split_signs(e: Expr) -> Expr | None:
 def _evaluate(exprs: Sequence[Expr], build: Callable[[Field], Value]) -> Expr | None:
     try:
         field = Field(exprs)
-        return field.write(build(field))
+        value = build(field)
+        return field.keep(field.write(value), value)
     except _OutsideError:
         return None
 
 
 _CANONICAL: dict[Expr, Expr | None] = {}
+_READ: dict[Expr, tuple[int, Value]] = {}
 
 
 def canonical(e: Expr) -> Expr | None:
@@ -602,6 +682,20 @@ def canonical(e: Expr) -> Expr | None:
     return _CANONICAL[e]
 
 
+def quotient(over: Expr, under: Expr) -> Expr | None:
+    """``over/under`` for numbers, ``under`` not 0: a multiple of a phase as one, any other in
+    canonical form; None when a part has no canonical form."""
+    if not (fits(over) and fits(under)):
+        return None
+    try:
+        field = Field([over, under])
+        value = field.mul(field.read(over), field.inverse(field.read(under)))
+        polar = field.polar(value)
+        return field.write(value) if polar is None else polar
+    except _OutsideError:
+        return None
+
+
 def squares(values: Sequence[Expr]) -> list[Expr] | None:
     """``|v|^2`` of each of ``values`` and last their sum, in canonical form, for values whose
     symbols are real; None when some value has no canonical form."""
@@ -611,6 +705,6 @@ def squares(values: Sequence[Expr]) -> list[Expr] | None:
         field = Field(values)
         read = [field.read(v) for v in values]
         parts = [field.mul(v, field.conj(v)) for v in read]
-        return [field.write(p) for p in (*parts, field.add(parts))]
+        return [field.keep(field.write(p), p) for p in (*parts, field.add(parts))]
     except _OutsideError:
         return None

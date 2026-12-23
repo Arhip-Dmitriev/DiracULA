@@ -38,6 +38,7 @@ bra with a ket.
 
 from __future__ import annotations
 
+import functools
 import itertools
 import math
 from collections.abc import Callable, Iterator, Sequence
@@ -556,7 +557,30 @@ def same(a: Expr | None, b: Expr | None) -> bool:
     if a is None or b is None:
         return False
     diff = expand(sympy.sympify(a) - sympy.sympify(b))
-    return bool(diff == 0 or sympy.simplify(diff) == 0)
+    if diff == 0:
+        return True
+    return not _is_polynomial(diff) and bool(sympy.simplify(diff) == 0)
+
+
+def _is_polynomial(e: Expr) -> bool:
+    """Whether ``e`` is built from rationals and symbols by sums, products and powers with
+    natural exponents."""
+    return all(
+        x.is_Rational
+        or x.is_Symbol
+        or x.is_Add
+        or x.is_Mul
+        or (x.is_Pow and x.exp.is_Integer and x.exp > 0)
+        for x in sympy.preorder_traversal(e)
+    )
+
+
+def _no_less(a: Expr, b: Expr) -> bool:
+    """Whether the sign of ``a - b`` is known and not negative."""
+    gap = expand(a - b)
+    if gap.is_nonnegative is None and not _is_polynomial(gap):
+        gap = sympy.simplify(gap)
+    return bool(gap.is_nonnegative)
 
 
 @dataclass
@@ -612,13 +636,48 @@ def ranged(ranges: dict[sympy.Symbol, tuple[Expr, Expr]]) -> Iterator[None]:
         _RANGES.reset(token)
 
 
-def _in_known_range(val: Expr, b: Bound) -> bool:
-    """Whether ``val`` is a symbol of the running :func:`ranged` scope within ``b``'s range."""
+_REGISTERS: ContextVar[dict[sympy.Symbol, tuple[Expr, Expr]] | None] = ContextVar(
+    "pathsum_registers", default=None
+)
+
+
+@contextmanager
+def registers(known: dict[sympy.Symbol, tuple[Expr, Expr]]) -> Iterator[None]:
+    """A scope that collects in ``known`` the inclusive range of each free symbol that is the
+    whole value of a register."""
+    token = _REGISTERS.set(known)
+    try:
+        yield
+    finally:
+        _REGISTERS.reset(token)
+
+
+def _collect_registers(s: State) -> None:
+    """The free symbols that are whole kets of ``s`` added to the running :func:`registers`."""
+    known = _REGISTERS.get()
+    if known is None:
+        return
+    for t in s.terms:
+        for v, w, d in zip(t.kets, s.widths, s.dims, strict=True):
+            if v.is_Symbol and not v.is_Dummy and v.is_integer and w is not None and d is not None:
+                known.setdefault(v, (sympy.S.Zero, d**w - 1))
+
+
+def _known_range(val: Expr) -> tuple[Expr, Expr] | None:
+    """The inclusive range of a symbol in the running :func:`ranged` or :func:`registers`
+    scope."""
     span = (_RANGES.get() or {}).get(val)
+    held = (_REGISTERS.get() or {}).get(val)
+    return held if held is not None and (span is None or not span[1].is_finite) else span
+
+
+def _in_known_range(val: Expr, b: Bound) -> bool:
+    """Whether ``val`` is a symbol of the running :func:`ranged` or :func:`registers` scope
+    within ``b``'s range."""
+    span = _known_range(val)
     if span is None:
         return False
-    low, high = sympy.simplify(span[0] - b.lo), sympy.simplify(b.hi - span[1])
-    return bool(low.is_nonnegative) and bool(high.is_nonnegative)
+    return _no_less(span[0], b.lo) and _no_less(b.hi, span[1])
 
 
 _APART: dict[tuple[object, ...], bool] = {}
@@ -1109,11 +1168,21 @@ def _indicator(c: sympy.Basic) -> Expr | None:
     return None
 
 
+def _inverts(x: sympy.Pow) -> bool:
+    """Whether the exponent of ``x`` is a negative number."""
+    return bool(x.exp.is_number and x.exp.is_negative)
+
+
 def piecewise_delta(p: sympy.Piecewise) -> Expr:
-    """A Piecewise whose conditions are integer (in)equations as a sum of delta terms."""
+    """A Piecewise whose conditions are integer (in)equations as a sum of delta terms; itself
+    when a value divides by an expression in the symbols of an earlier condition."""
     out: Expr = sympy.S.Zero
     rest: Expr = sympy.S.One
+    seen: set[sympy.Basic] = set()
     for value, cond in p.args:
+        if seen and any(seen & x.base.free_symbols for x in value.atoms(sympy.Pow) if _inverts(x)):
+            return p
+        seen |= cond.free_symbols
         if cond is sympy.true:
             return expand(out + rest * value)
         ind = _indicator(cond)
@@ -1384,7 +1453,9 @@ def apply(op: Operator, s: State) -> State:
         raise PathSumError("operators act on kets; apply to |psi>, not <psi|")
     token = _SCOPE.set(Params(free_symbols(s))) if _SCOPE.get() is None else None
     try:
-        return simplify(_resolved(_apply(op, s, 0, len(s.widths))))
+        out = _resolved(_apply(op, s, 0, len(s.widths)))
+        _collect_registers(_resolved(s))
+        return simplify(out)
     finally:
         if token is not None:
             _SCOPE.reset(token)
@@ -1396,7 +1467,9 @@ def apply_on(op: Operator, s: State, i: int, j: int) -> State:
         raise PathSumError("operators act on kets; apply to |psi>, not <psi|")
     token = _SCOPE.set(Params(free_symbols(s))) if _SCOPE.get() is None else None
     try:
-        return simplify(_resolved(_apply(op, s, i, j)))
+        out = _resolved(_apply(op, s, i, j))
+        _collect_registers(_resolved(s))
+        return simplify(out)
     finally:
         if token is not None:
             _SCOPE.reset(token)
@@ -1722,8 +1795,8 @@ def inner(a: State, b: State) -> Expr:
         a, b = merge(a, 0, len(a.widths)), merge(b, 0, len(b.widths))
     total: Expr = sympy.S.Zero
     with dimensional(a.dims):
-        for ta in a.terms:
-            for tb in (fresh(t) for t in b.terms):
+        for ta in (_folded(fresh(t)) for t in a.terms):
+            for tb in (_folded(fresh(t)) for t in b.terms):
                 total += _contract(ta, tb, a.widths, a.dims)
         return _join_deltas(real_form(_simp(_delta_tidy(total))))
 
@@ -1736,6 +1809,101 @@ def _join_deltas(e: Expr) -> Expr:
     ]
     shared = [f for f in dict.fromkeys(deltas) if deltas.count(f) > 1]
     return sympy.collect(e, shared, sympy.factor) if shared and not e.has(sympy.Sum) else e
+
+
+def _is_width(w: Expr) -> bool:
+    """Whether ``w >= 0`` for register widths of at least 1 and symbols above their running
+    lower bounds."""
+    if _reaches(w, sympy.S.Zero) or _at_least(w, sympy.S.Zero):
+        return True
+    for x, (lo, _) in (_RANGES.get() or {}).items():
+        slope = w.coeff(x)
+        if slope.is_positive and lo.is_finite and x not in expand(w - slope * x).free_symbols:
+            return _reaches(expand(w.xreplace({x: lo})), sympy.S.Zero)
+    return False
+
+
+def _cut(e: Expr, x: sympy.Symbol) -> Expr:
+    """``e`` with ``x xor 2^k floor(x/2^k)`` as ``x mod 2^k``, ``x xor (x mod 2^k)`` as
+    ``2^k floor(x/2^k)`` and ``c x mod p^n`` as ``c (x mod p^(n-s))`` for ``c = p^s``."""
+
+    def level(v: Expr) -> tuple[Expr, bool] | None:
+        """``(2^k, low)`` for v the part of x below (low) or from bit k on."""
+        if isinstance(v, sympy.Mod) and v.args[0] == x and _exponent(v.args[1]) is not None:
+            return v.args[1], True
+        for f in v.atoms(sympy.floor):
+            c = sympy.cancel(v / f)
+            if _exponent(c) is not None and expand(f.args[0] * c - x) == 0:
+                return c, False
+        return None
+
+    def mask(v: xor) -> Expr:
+        leaves = _xor_leaves(v)
+        for n, leaf in enumerate(leaves):
+            at = level(leaf) if x in leaves else None
+            if at is not None:
+                size, low = at
+                rest = [w for k, w in enumerate(leaves) if k != n]
+                rest.remove(x)
+                other = size * sympy.floor(x / size) if low else sympy.Mod(x, size)
+                return _xor_of([*rest, other])
+        return v
+
+    def scaled(v: sympy.Mod) -> Expr:
+        c, u = v.args[0].as_coeff_Mul()
+        base = next((q for q in sympy.factorint(c) if c.is_Integer and c > 1), None)
+        w = None if base is None or u != x else _digit_width(v.args[1], base)
+        k = None if w is None else sympy.multiplicity(base, int(c))
+        if k is None or c != base**k or not _is_width(expand(w - k)):
+            return v
+        return c * sympy.Mod(x, base ** expand(w - k))
+
+    e = e.replace(lambda v: isinstance(v, xor), mask)
+    return e.replace(lambda v: isinstance(v, sympy.Mod) and x in v.free_symbols, scaled)
+
+
+def _folded(t: Term) -> Term:
+    """``t`` with an index over ``0..M E - 1`` that it reads only mod M, or only through its
+    quotient by M, replaced by an index over the values read, their count a factor."""
+    for b in t.bound:
+        x, size = b.symbol, b.hi + 1
+        if b.lo != 0 or _binds(t, b) or not any(k.has(sympy.floor, sympy.Mod) for k in t.kets):
+            continue
+        amp, kets = _cut(t.amp, x), [_cut(k, x) for k in t.kets]
+        parts = {f for e in (amp, *kets) for f in e.atoms(sympy.floor, sympy.Mod) if f.has(x)}
+        if len(parts) != 1:
+            continue
+        (f,) = parts
+        y = sympy.Dummy(x.name, integer=True)
+        amp, kets = amp.xreplace({f: y}), [k.xreplace({f: y}) for k in kets]
+        low = isinstance(f, sympy.Mod)
+        step = f.args[1] if low else sympy.cancel(x / f.args[0])
+        if any(e.has(x) for e in (amp, *kets)) or (low and f.args[0] != x) or step.has(x):
+            continue
+        count = _quotient(size, step)
+        if count is None:
+            continue
+        top, times = (step, count) if low else (count, step)
+        bound = tuple(Bound(y, sympy.S.Zero, top - 1) if v is b else v for v in t.bound)
+        return _folded(Term(amp * times, bound, tuple(kets)))
+    return t
+
+
+def _quotient(size: Expr, step: Expr) -> Expr | None:
+    """``size / step`` where it is known to be a positive integer."""
+    if size.is_Integer and step.is_Integer:
+        return size / step if step > 0 and size % step == 0 else None
+    ratio = sympy.powsimp(size / step)
+    if ratio.is_Integer:
+        return ratio if ratio > 0 else None
+    if step.is_Integer and step > 1 and len(sympy.factorint(step)) == 1:
+        ((base, k),) = sympy.factorint(step).items()
+        w = _digit_width(size, sympy.Integer(base))
+        fits = w is not None and _is_width(expand(w - k))
+        return sympy.Integer(base) ** expand(w - k) if fits else None
+    if ratio.is_Pow and ratio.base.is_integer and ratio.exp.is_integer:
+        return ratio if _is_width(expand(ratio.exp)) else None
+    return None
 
 
 def _contract(
@@ -1767,6 +1935,20 @@ def _geometric(amp: Expr, b: Bound, others: Sequence[Bound] = ()) -> Expr | None
         if done is not None:
             return done.xreplace(back)
     return None
+
+
+def _fits_below(v: Expr, size: Expr, bounds: Sequence[Bound] = ()) -> bool:
+    """Whether ``v`` provably lies in ``0..size-1`` over the ranges of ``bounds``."""
+    if v.is_Integer:
+        top = size - 1
+        return v == 0 or bool(v > 0 and (_reaches(top, v) or _at_least(top, v)))
+    full = Bound(sympy.Dummy("x", integer=True), sympy.S.Zero, size - 1)
+    return _inside(v, full, bounds) or _in_known_range(v, full)
+
+
+def _low_part(v: Expr, size: Expr, bounds: Sequence[Bound] = ()) -> Expr:
+    """``v mod size``: v itself where it provably lies in ``0..size-1``."""
+    return v if _fits_below(v, size, bounds) else sympy.Mod(v, size)
 
 
 def _geometric_core(amp: Expr, b: Bound, others: Sequence[Bound]) -> Expr | None:
@@ -1803,9 +1985,12 @@ def _geometric_core(amp: Expr, b: Bound, others: Sequence[Bound]) -> Expr | None
         pos = [x for c, x in signs if c == 1]
         neg = [x for c, x in signs if c == -1]
         if len(parts) == 1:
-            return rest * other * count * sympy.KroneckerDelta(parts[0] * signs[0][0], 0)
+            low = _low_part(signs[0][1], count, others)
+            return rest * other * count * sympy.KroneckerDelta(low, 0)
         if len(pos) == 1 and len(neg) == 1:
-            return rest * other * count * sympy.KroneckerDelta(pos[0], neg[0])
+            if all(_fits_below(x, count, others) for x in (*pos, *neg)):
+                return rest * other * count * sympy.KroneckerDelta(pos[0], neg[0])
+            return rest * other * count * sympy.KroneckerDelta(sympy.Mod(level, count), 0)
     terms = [p for p in parts if not p.is_Integer]
     const = sympy.Add(*(p for p in parts if p.is_Integer))
     if len(terms) == 1 and const != 0 and abs(terms[0].as_coeff_Mul()[0]) == 1:
@@ -1813,6 +1998,8 @@ def _geometric_core(amp: Expr, b: Bound, others: Sequence[Bound]) -> Expr | None
         target = -c * const
         if target.is_negative:
             target = expand(count + target)
+        if not (_fits_below(u, count, others) and _fits_below(target, count, others)):
+            return rest * other * count * sympy.KroneckerDelta(sympy.Mod(level, count), 0)
         return rest * other * count * sympy.KroneckerDelta(u, target)
     if level.is_Integer and count.is_Integer:
         return rest * other * (count if int(level) % int(count) == 0 else 0)
@@ -1835,6 +2022,8 @@ def _geometric_any(amp: Expr, b: Bound, pair: bool = False) -> Expr | None:
             base, e = sympy.E, expand(f.args[0])
         elif f.is_Pow and sym not in f.base.free_symbols:
             base, e = f.base, expand(f.exp)
+            if base == -1:
+                e = e.xreplace({bitdot(1, sym): sym})
         else:
             return None
         slope = sympy.diff(e, sym)
@@ -1860,11 +2049,11 @@ def _geometric_any(amp: Expr, b: Bound, pair: bool = False) -> Expr | None:
 
 
 def _sum_out(amp: Expr, bound: list[Bound]) -> Expr:
-    for b in bound:
+    for b in _inner_first(bound):
         if b.symbol not in amp.free_symbols:
             amp = amp * (b.hi - b.lo + 1)
             continue
-        geo = _geometric(amp, b)
+        geo = _geometric(amp, b, bound)
         if geo is None:
             geo = _bit_character(amp, b, {})
         if geo is None:
@@ -1873,17 +2062,18 @@ def _sum_out(amp: Expr, bound: list[Bound]) -> Expr:
     return amp
 
 
-def _character(f: Expr, sym: sympy.Symbol) -> Expr | None:
-    """The partner v of a factor ``(-1)^bitdot(sym, v)`` or ``e^{+-2 pi i ddot(sym, v, d)/d}``."""
+def _character(f: Expr, sym: sympy.Symbol) -> tuple[Expr, Expr] | None:
+    """``(v, d)`` for a factor ``(-1)^bitdot(sym, v)`` (d = 2) or
+    ``e^{+-2 pi i ddot(sym, v, d)/d}``."""
     if f.is_Pow and f.base == -1 and isinstance(f.exp, bitdot) and sym in f.exp.args:
-        return next((x for x in f.exp.args if x != sym), sym)
+        return next((x for x in f.exp.args if x != sym), sym), TWO
     if isinstance(f, sympy.exp):
         hits = [x for x in f.args[0].atoms(ddot) if sym in x.args[:2]]
         if len(hits) == 1:
             dd = hits[0]
             c = sympy.simplify(f.args[0] / dd * dd.args[2] / (2 * sympy.pi * sympy.I))
             if c in (1, -1):
-                return next((x for x in dd.args[:2] if x != sym), sym)
+                return next((x for x in dd.args[:2] if x != sym), sym), dd.args[2]
     return None
 
 
@@ -1914,29 +2104,36 @@ def _parity(amp: Expr, b: Bound, bound: Sequence[Bound]) -> Expr | None:
     hits = [(f, v) for f in factors if (v := _character(f, sym)) is not None]
     if len(hits) != 1:
         return None
-    hit, v = hits[0]
+    hit, (v, d) = hits[0]
+    if _digit_width(b.hi + 1, d) is None:
+        return None
     rest = sympy.Mul(*(f for f in factors if f is not hit))
     if sym in rest.free_symbols or v == sym:
         return None
     partner = next((x for x in bound if x.symbol == v), None)
-    if not (v.is_Integer or (partner is not None and partner.lo == 0 and same(partner.hi, b.hi))):
+    alike = partner is not None and partner.lo == 0 and same(partner.hi, b.hi)
+    if not (alike or (v.is_Integer and _fits_below(v, b.hi + 1))):
         return None
     return rest * (b.hi + 1) * sympy.KroneckerDelta(v, 0)
 
 
-def _eliminate_deltas(t: Term) -> Term:
-    """``[i = c]`` factors with ``i`` a bound index and ``c`` in its range substituted."""
+def _eliminate_deltas(t: Term, limits: dict[sympy.Symbol, Expr] | None = None) -> Term:
+    """``[i = c]`` factors with ``i`` a bound index and ``c`` in its range substituted; zero
+    over an empty range. ``limits`` bounds free values (exclusive)."""
     changed = True
     while changed:
         changed = False
+        if any(_size(b).is_nonpositive for b in t.bound):
+            return Term(sympy.S.Zero, (), t.kets)
         for f in sympy.Mul.make_args(t.amp):
             if not isinstance(f, sympy.KroneckerDelta):
                 continue
             for sym, val in (f.args, f.args[::-1]):
                 b = next((x for x in t.bound if x.symbol == sym), None)
-                if b is None or sym in val.free_symbols:
+                if b is None or sym in val.free_symbols or _circles(t, sym, val):
                     continue
                 other = next((x for x in t.bound if x.symbol == val), None)
+                end = val == b.lo or same(val, b.hi)
                 inside = (
                     _inside(val, b, t.bound)
                     or _in_known_range(val, b)
@@ -1947,10 +2144,9 @@ def _eliminate_deltas(t: Term) -> Term:
                         and b.lo <= val <= b.hi
                     )
                     or (val.is_Integer and b.lo.is_Integer and b.lo <= val and _at_least(b.hi, val))
-                    or val == b.lo
+                    or (end and _filled(b, t.bound, limits or {}))
                     or (val.is_Integer and b.lo.is_Integer and b.lo <= val and _reaches(b.hi, val))
                     or (other is not None and same(other.lo, b.lo) and same(other.hi, b.hi))
-                    or same(val, b.hi)
                 )
                 if inside:
                     t = _subs_term(t, {sym: val})
@@ -1962,12 +2158,40 @@ def _eliminate_deltas(t: Term) -> Term:
                     or _solve_xor_delta(f, t.bound)
                     or _solve_affine_delta(f, t.bound)
                 )
-                if solved is not None:
+                if solved is not None and not any(_circles(t, x, v) for x, v in solved.items()):
                     t = _subs_term(t, solved)
                     changed = True
             if changed:
                 break
+        if not changed:
+            amp = _joint_deltas(t.amp, {b.symbol for b in t.bound})
+            if amp is not None:
+                t, changed = Term(amp, t.bound, t.kets), True
     return t
+
+
+def _joint_deltas(amp: Expr, syms: set[sympy.Symbol]) -> Expr | None:
+    """``amp`` with x replaced by y in the first delta that holds both, next to a factor
+    ``[x = y]`` of two indices of ``syms``; None without one."""
+    factors = list(sympy.Mul.make_args(amp))
+    deltas = [f for f in factors if isinstance(f, sympy.KroneckerDelta)]
+    for f in deltas:
+        x, y = f.args
+        if x not in syms or y not in syms:
+            continue
+        for g in deltas:
+            if g is not f and {x, y} <= g.free_symbols:
+                gap = expand((g.args[0] - g.args[1]).xreplace({x: y}))
+                up = sympy.Add(*(v for v in sympy.Add.make_args(gap) if v.as_coeff_Mul()[0] > 0))
+                return sympy.Mul(
+                    *(h for h in factors if h is not g), sympy.KroneckerDelta(up, expand(up - gap))
+                )
+    return None
+
+
+def _circles(t: Term, sym: Expr, val: Expr) -> bool:
+    """Whether an index of ``val`` has a range that depends on ``sym``."""
+    return any(b.symbol in val.free_symbols and _holds(b, sym) for b in t.bound)
 
 
 def _solve_xor_delta(f: sympy.KroneckerDelta, bound: Sequence[Bound]) -> dict[Expr, Expr] | None:
@@ -2055,7 +2279,7 @@ def _span(e: Expr, bounds: Sequence[Bound]) -> tuple[Expr, Expr] | None:
         return e, e
     if e in table:
         return table[e].lo, table[e].hi
-    known = (_RANGES.get() or {}).get(e)
+    known = _known_range(e)
     if known is not None:
         return known
     if (
@@ -2105,27 +2329,191 @@ def _inside_plain(val: Expr, b: Bound, bounds: Sequence[Bound]) -> bool:
     span = _span(val, [x for x in bounds if x.symbol != b.symbol])
     if span is None:
         return False
-    lo, hi = (sympy.simplify(x) for x in span)
-    low, high = sympy.simplify(lo - b.lo), sympy.simplify(b.hi - hi)
-    return bool(low.is_nonnegative) and bool(high.is_nonnegative)
+    return _no_less(span[0], b.lo) and _no_less(b.hi, span[1])
 
 
 def _at_least(hi: Expr, v: Expr) -> bool:
-    """Whether ``hi >= v`` for every value of its symbols of at least 1 (register widths and
-    dimensions), ``hi`` being ``d^w - 1``-like and growing in each symbol."""
+    """Whether ``hi >= v`` for every value of its symbols of at least 1 (register widths) or 2
+    (dimensions, the bases of symbolic powers), ``hi`` being ``d^w - 1``-like and growing in
+    each symbol."""
     syms = [x for x in hi.free_symbols if not isinstance(x, sympy.Dummy)]
     if not syms or not all(x.is_nonnegative for x in syms):
         return False
-    low = hi.xreplace({x: sympy.S.One for x in syms})
+    bases = {x.base for x in hi.atoms(sympy.Pow) if not x.exp.is_number}
+    least = {x: TWO if x in bases else sympy.S.One for x in syms}
+    low = hi.xreplace(least)
     if not low.is_Integer or low < v:
         return False
-    return all(sympy.diff(hi, x).xreplace({y: sympy.S.One for y in syms}).is_positive for x in syms)
+    return all(sympy.diff(hi, x).xreplace(least).is_positive for x in syms)
 
 
 def _reaches(hi: Expr, v: Expr) -> bool:
     """Whether ``hi >= v`` by the lower bounds of the symbols of ``hi``."""
     low = _lower(expand(hi - v))
     return low is not None and bool(low >= 0)
+
+
+def _inner_first(bound: Sequence[Bound]) -> list[Bound]:
+    """``bound`` in an order where no range holds the index of an earlier one."""
+    rest, out = list(bound), []
+    while rest:
+        k = next(
+            k
+            for k, b in enumerate(rest)
+            if not any(b.symbol in (x.lo + x.hi).free_symbols for x in rest if x is not b)
+        )
+        out.append(rest.pop(k))
+    return out
+
+
+def _holds(b: Bound, x: sympy.Symbol) -> bool:
+    """Whether the range of ``b`` depends on ``x``."""
+    return x in b.lo.free_symbols or x in b.hi.free_symbols
+
+
+def _binds(t: Term, b: Bound) -> bool:
+    """Whether the range of another index of ``t`` depends on ``b``."""
+    return any(_holds(x, b.symbol) for x in t.bound)
+
+
+def _size(b: Bound) -> Expr:
+    """The number of values in the range of ``b``."""
+    return expand(b.hi - b.lo + 1)
+
+
+def _filled(b: Bound, others: Sequence[Bound], limits: dict[sympy.Symbol, Expr]) -> bool:
+    """Whether the range of ``b`` has a value: proved when its ends hold an index of ``others``
+    or a value below ``limits``, taken for granted for the others."""
+    size = _size(b)
+    if size.is_Integer:
+        return bool(size > 0)
+    if not any(x.is_Dummy or x in limits for x in size.free_symbols):
+        return True
+    return _never_below(size, 1, others, limits)
+
+
+def _never_below(
+    v: Expr, least: int, others: Sequence[Bound], limits: dict[sympy.Symbol, Expr]
+) -> bool:
+    """Whether ``v >= least`` over the ranges of ``others`` and the values below ``limits``."""
+    held = [x for x in others if x.symbol not in limits]
+    held += [Bound(x, sympy.S.Zero, top - 1) for x, top in limits.items()]
+    with ranged({x.symbol: (x.lo, x.hi) for x in held}):
+        if _reaches(v, sympy.Integer(least)):
+            return True
+        ends = _extremes(v, _inner_first(held))
+        return ends is not None and _reaches(ends[1], sympy.Integer(least))
+
+
+def _summable(
+    b: Bound, bound: Sequence[Bound], limits: dict[sympy.Symbol, Expr] | None = None
+) -> bool:
+    """Whether no other range of ``bound`` depends on ``b``, and the length of its own range,
+    when it depends on other indices or on a value below ``limits``, is never negative."""
+    others = [x for x in bound if x.symbol != b.symbol]
+    size, tops = _size(b), {k: v for k, v in (limits or {}).items() if k != b.symbol}
+    if any(_holds(x, b.symbol) for x in others):
+        return False
+    if size.is_Integer:
+        return bool(size >= 0)
+    if not any(x.is_Dummy or x in tops for x in size.free_symbols):
+        return True
+    return _never_below(size, 0, others, tops)
+
+
+def _power_sum(amp: Expr, b: Bound) -> Expr | None:
+    """``sum_b amp`` for a polynomial in ``b``; None for the others."""
+    if not amp.is_polynomial(b.symbol):
+        return None
+    done = sympy.S.Zero
+    for (k,), c in sympy.Poly(amp, b.symbol).terms():
+        x = sympy.Dummy("m", integer=True)
+        done += c * sympy.summation(x**k, (x, b.lo, b.hi))
+    return sympy.factor(done)
+
+
+def _extremes(v: Expr, bound: Sequence[Bound]) -> tuple[Expr, Expr] | None:
+    """The largest and the least value of ``v`` over the indices ``bound``, inner first, when
+    ``v`` is monotone in each; None otherwise."""
+    low = v
+    for b in bound:
+        x = b.symbol
+        ends = []
+        for e, up in ((v, True), (low, False)):
+            step = expand(e.xreplace({x: x + 1}) - e)
+            if not _reaches(step, sympy.S.Zero):
+                if not _reaches(-step, sympy.S.Zero):
+                    return None
+                up = not up
+            ends.append(expand(e.xreplace({x: b.hi if up else b.lo})))
+        v, low = ends
+    return v, low
+
+
+def _greatest(v: Expr, bound: Sequence[Bound]) -> Expr | None:
+    """The largest value of ``v`` over the indices ``bound``, inner first, when ``v`` is
+    monotone in each and never negative; None otherwise."""
+    ends = _extremes(v, bound)
+    return ends[0] if ends is not None and _reaches(ends[1], sympy.S.Zero) else None
+
+
+def _least_values(bound: Sequence[Bound]) -> dict[sympy.Symbol, tuple[Expr, Expr]]:
+    """The indices ``bound``, inner first, and the symbols of their ends in the inclusive ranges
+    where no index range is empty."""
+    floors = {b.symbol: (b.lo, b.hi) for b in bound}
+    for b in bound:
+        c, rest = expand(b.hi - floors[b.symbol][0]).as_coeff_Add()
+        if rest.is_Symbol and c.is_Integer:
+            lo, hi = floors.get(rest, (sympy.S.Zero, sympy.oo))
+            floors[rest] = (sympy.Max(lo, -c), hi)
+    return floors
+
+
+def nested_top(b: Bound, others: Sequence[Bound]) -> Expr | None:
+    """The largest value of the index ``b`` whose range depends on the indices ``others``; None
+    when it is not known."""
+    inner = _inner_first(others)
+    with ranged(_least_values(inner)):
+        ends = _extremes(b.hi, inner)
+    return None if ends is None else ends[0]
+
+
+def holds_values(d: Expr, top: Expr) -> bool:
+    """Whether one digit of base ``d`` provably holds every value up to ``top``."""
+    return _reaches(d - 1, top)
+
+
+def filled_width(s: State, k: int, d: Expr) -> Expr | None:
+    """The fewest base-d digits holding every value of register k of a sum over indices; None
+    when no width is provably the least."""
+    if not d.is_Integer or not any(t.bound for t in s.terms):
+        return None
+    tops = []
+    for t in s.terms:
+        inner = _inner_first(t.bound)
+        floors = _least_values(inner)
+        with ranged(floors):
+            top = _greatest(t.kets[k], inner)
+        if top is None:
+            return None
+        tops.append((top, floors))
+    if all(v.is_Integer for v, _ in tops):
+        return sympy.Integer(sum(1 for _ in _digits(max(1, *(int(v) for v, _ in tops)), int(d))))
+    widths = set()
+    for part in (p for v, _ in tops for p in sympy.Add.make_args(v)):
+        c, power = part.as_coeff_Mul()
+        if power.is_Pow and power.base == d and c.is_positive:
+            size = sympy.ceiling(sympy.log(c, d))
+            widths |= {expand(power.exp + size + x) for x in (-1, 0, 1)}
+    for w in sorted(widths, key=sympy.default_sort_key):
+        fits, tight = True, False
+        for v, floors in tops:
+            with ranged(floors):
+                fits = fits and _reaches(d**w - 1, v)
+                tight = tight or _reaches(v, d ** (w - 1)) or same(v, d**w - 1)
+        if fits and tight:
+            return w
+    return None
 
 
 def _reduce_mods(t: Term) -> Term:
@@ -2172,6 +2560,7 @@ def _reindex_shifts(t: Term) -> Term:
                 b.lo == 0
                 and same(b.hi + 1, modulus)
                 and b.symbol not in shift.free_symbols
+                and not _binds(t, b)
                 and shift.is_integer
                 and not any(b.symbol in x.free_symbols for j, x in enumerate(t.kets) if j != r)
             ):
@@ -2198,6 +2587,7 @@ def _reindex_digit_shifts(t: Term) -> Term:
             b is not None
             and b.lo == 0
             and same(b.hi + 1, d**w)
+            and not _binds(t, b)
             and v not in t.amp.free_symbols
             and not any(v in x.free_symbols for j, x in enumerate(kets) if j != r)
         ):
@@ -2216,6 +2606,7 @@ def _reindex_ladders(t: Term, s: State) -> Term:
         for b in t.bound:
             if (
                 b.symbol in k.free_symbols
+                and not _binds(t, b)
                 and _full_range(b, s.widths[r], s.dims[r])
                 and b.symbol not in t.amp.free_symbols
                 and not any(b.symbol in x.free_symbols for j, x in enumerate(kets) if j != r)
@@ -2247,7 +2638,7 @@ def _reindex_reflections(t: Term) -> Term:
     operations in the amplitude and kets."""
     for b in t.bound:
         mirror = {b.symbol: b.lo + b.hi - b.symbol}
-        if not any(b.symbol in e.free_symbols for e in (t.amp, *t.kets)):
+        if not any(b.symbol in e.free_symbols for e in (t.amp, *t.kets)) or _binds(t, b):
             continue
         amp = expand(t.amp.xreplace(mirror))
         kets = tuple(expand(k.xreplace(mirror)) for k in t.kets)
@@ -2288,6 +2679,7 @@ def _listed(s: State) -> list[Term] | None:
 
 def simplify(s: State) -> State:
     """Terms tidied, zero terms dropped, and bound indices outside every ket summed out."""
+    _collect_registers(s)
     listed = _listed(s)
     if listed:
         return _with(s, terms=listed)
@@ -2297,8 +2689,8 @@ def simplify(s: State) -> State:
         t = _reindex_ladders(t, s)
         amp = tidy(t.amp)
         bound = list(t.bound)
-        for b in list(bound):
-            if any(b.symbol in k.free_symbols for k in t.kets):
+        for b in _inner_first(bound):
+            if any(b.symbol in k.free_symbols for k in t.kets) or not _summable(b, bound):
                 continue
             if b.symbol not in amp.free_symbols:
                 amp = amp * (b.hi - b.lo + 1)
@@ -2311,13 +2703,17 @@ def simplify(s: State) -> State:
                 limits = {x.symbol: x.hi + 1 for x in bound if x.lo == 0}
                 geo = _bit_character(amp, b, limits)
             if geo is None:
-                geo = _digit_character(amp, b)
+                geo = _digit_character(amp, b, bound)
             if geo is None:
                 geo = _geometric_any(amp, b, pair=True)
             if geo is not None:
                 amp = _delta_tidy(tidy(geo))
                 bound.remove(b)
-        inner_bounds = [b for b in bound if not any(b.symbol in k.free_symbols for k in t.kets)]
+        inner_bounds = [
+            b
+            for b in bound
+            if not any(b.symbol in k.free_symbols for k in t.kets) and _summable(b, bound)
+        ]
         while inner_bounds:
             found = _digit_product(
                 amp, inner_bounds, {x.symbol: x.hi + 1 for x in bound if x.lo == 0}
@@ -2854,16 +3250,18 @@ def _solve_alike(
     lhs: Expr, rhs: Expr, bound: list[Bound], width: Expr, dim: Expr
 ) -> tuple[Expr, Expr] | None:
     """``(u, v)`` solving ``f(u) = f(v)`` for full-range bound indices u and v of a qubit
-    register and an :func:`_unipotent` f."""
+    register and an f that is :func:`_unipotent` or has a :func:`_linear_inverse`."""
     bits = _qubit_count(width, dim)
-    if bits is None or not (isinstance(lhs, xor) and isinstance(rhs, xor)):
+    if bits is None or type(lhs) is not type(rhs) or not isinstance(lhs, (xor, xorladder)):
         return None
     full = [b.symbol for b in bound if _full_range(b, width, dim)]
     with ranged({b.symbol: (b.lo, b.hi) for b in bound}):
         for u in (x for x in full if x in lhs.free_symbols):
             for v in (x for x in full if x in rhs.free_symbols and x != u):
                 alike = _xor_expand(lhs.xreplace({u: v})) == _xor_expand(rhs)
-                if alike and _unipotent(lhs, u, bits):
+                if alike and (
+                    _unipotent(lhs, u, bits) or _linear_inverse(lhs, u, bits) is not None
+                ):
                     return u, v
     return None
 
@@ -3006,10 +3404,7 @@ def _bit_character(amp: Expr, b: Bound, limits: dict[sympy.Symbol, Expr]) -> Exp
     if b.lo != 0:
         return None
     size = b.hi + 1
-    w = sympy.log(size, 2) if not size.is_Integer else None
-    if size.is_Integer and int(size) & (int(size) - 1):
-        return None
-    if w is not None and not same(TWO ** sympy.simplify(w), size):
+    if _digit_width(size, TWO) is None:
         return None
     amp = _signs(amp, [sym], frozenset({sym}) if same(size, 2) else frozenset())
     factors = sympy.Mul.make_args(amp)
@@ -3055,10 +3450,10 @@ def _bit_character(amp: Expr, b: Bound, limits: dict[sympy.Symbol, Expr]) -> Exp
     return None
 
 
-def _digit_character(amp: Expr, b: Bound) -> Expr | None:
+def _digit_character(amp: Expr, b: Bound, others: Sequence[Bound]) -> Expr | None:
     """``sum_b C e^{2 pi i sum_j c_j ddot(b, v_j, d)}`` over ``0..d^w - 1``: ``d^w C`` when the
     digitwise combination of the v_j vanishes (``[v = 0]`` for one partner of unit weight),
-    else 0; None outside that form."""
+    else 0; None outside that form. The v_j are read over the ranges of ``others``."""
     sym = b.symbol
     if b.lo != 0:
         return None
@@ -3102,7 +3497,7 @@ def _digit_character(amp: Expr, b: Bound) -> Expr | None:
         if not m.is_Integer:
             return None
         parts.append((m, sympy.S.One))
-    if base is None:
+    if base is None or _digit_width(size, base) is None:
         return None
     if not (base.is_Integer and size.is_Integer):
         if len(parts) == 1 and parts[0][0] % base in (1, base - 1):
@@ -3110,14 +3505,14 @@ def _digit_character(amp: Expr, b: Bound) -> Expr | None:
                 rest
                 * sympy.exp(2 * sympy.pi * sympy.I * other)
                 * size
-                * (sympy.KroneckerDelta(parts[0][1], 0))
+                * (sympy.KroneckerDelta(_low_part(parts[0][1], size, others), 0))
             )
         if len(parts) == 2 and parts[0][0] in (1, -1) and parts[0][0] + parts[1][0] == 0:
             return (
                 rest
                 * sympy.exp(2 * sympy.pi * sympy.I * other)
                 * size
-                * sympy.KroneckerDelta(parts[0][1], parts[1][1])
+                * sympy.KroneckerDelta(*(_low_part(v, size, others) for _, v in parts))
             )
         return None
     d = int(base)
@@ -3126,6 +3521,7 @@ def _digit_character(amp: Expr, b: Bound) -> Expr | None:
         top, width = top * d, width + 1
     if top != int(size):
         return None
+    parts = [(m, _low_part(v, size, others) if v.is_Symbol else v) for m, v in parts]
     spread = _repeated_partners(parts, d, width, size)
     if spread is not None:
         return rest * sympy.exp(2 * sympy.pi * sympy.I * other) * size * spread
@@ -3135,7 +3531,7 @@ def _digit_character(amp: Expr, b: Bound) -> Expr | None:
                 rest
                 * sympy.exp(2 * sympy.pi * sympy.I * other)
                 * size
-                * (sympy.KroneckerDelta(parts[0][1], 0))
+                * (sympy.KroneckerDelta(_low_part(parts[0][1], size, others), 0))
             )
         return None
     total = [0] * width
@@ -3230,13 +3626,18 @@ class _Digits:
         return c * (sympy.Integer(self.d) ** self.w - 1) / (self.d - 1)
 
 
-def _digit_width(size: Expr, d: int) -> Expr | None:
-    """w with ``size = d^w``."""
+@functools.lru_cache(maxsize=1024)
+def _digit_width(size: Expr, d: Expr | int) -> Expr | None:
+    """The integer w with ``size = d^w``."""
     if size.is_Integer:
+        if not sympy.sympify(d).is_Integer or d < 2:
+            return None
         w = sympy.multiplicity(d, int(size)) if size > 1 else 0
         return sympy.Integer(w) if d**w == int(size) else None
+    if same(size, d):
+        return sympy.S.One
     w = sympy.simplify(sympy.expand_log(sympy.log(size, d), force=True))
-    return w if w.is_integer is not False and same(sympy.Integer(d) ** w, size) else None
+    return w if w.is_integer and same(sympy.sympify(d) ** w, size) else None
 
 
 def _digit_product(
@@ -3422,7 +3823,7 @@ def _digit_form(
 
     if not all(v.is_number for v in table.values()):
         return None
-    first = table[zero]
+    first = _digit_ratio(table[zero])
     ones = [table[unit(i)] for i in range(len(free))]
     both = {(i, j): table[unit(i, j)] for i in range(len(free)) for j in range(i)}
     for k, v in table.items():
@@ -3450,9 +3851,10 @@ def _digit_form(
 def _digit_ratio(r: Expr) -> Expr:
     """A quotient of one-position sums simplified."""
     over, under = r.as_numer_denom()
-    if _is_zero_number(over - under):
-        return sympy.S.One
-    return sympy.radsimp(sympy.simplify(r))
+    short = circular.quotient(over, under)
+    if short is not None:
+        return short
+    return sympy.S.One if _is_zero_number(over - under) else sympy.radsimp(sympy.simplify(r))
 
 
 def _bit_counts(table: dict[tuple[int, ...], Expr], free: Sequence[Expr], reg: _Digits) -> Expr:
@@ -3749,11 +4151,25 @@ def _close(
         return _close_bounded(amp, list(bound), limits, digits_ok)
 
 
+def _drop_unit(f: sympy.KroneckerDelta) -> Expr:
+    """``[0 = c u mod p^n]`` as ``[0 = u mod p^n]`` for an integer c prime to p."""
+    for zero, m in (f.args, f.args[::-1]):
+        if zero != 0 or not isinstance(m, sympy.Mod):
+            continue
+        c, u = expand(m.args[0]).as_content_primitive()
+        base = m.args[1].as_base_exp()[0]
+        if c.is_Integer and base.is_Integer and c != 1 and math.gcd(int(c), int(base)) == 1:
+            return sympy.KroneckerDelta(0, sympy.Mod(u, m.args[1]))
+    return f
+
+
 def _close_bounded(
     amp: Expr, bound: list[Bound], limits: dict[sympy.Symbol, Expr], digits_ok: bool
 ) -> Expr:
     """:func:`_close` on an amplitude already split into its additive parts."""
     limits = {**limits, **{b.symbol: b.hi + 1 for b in bound if b.lo == 0}}
+    if amp.has(sympy.Mod):
+        amp = amp.replace(lambda x: isinstance(x, sympy.KroneckerDelta), _drop_unit)
     with ranged({b.symbol: (b.lo, b.hi) for b in bound}):
         amp = _delta_tidy(amp)
     if amp.has(sympy.Mod, bitdot):
@@ -3761,11 +4177,14 @@ def _close_bounded(
     progress = True
     while progress and bound:
         progress = False
-        t = _eliminate_deltas(Term(amp, tuple(bound), ()))
+        t = _eliminate_deltas(Term(amp, tuple(bound), ()), limits)
+        if t.amp == 0:
+            return sympy.S.Zero
         if len(t.bound) < len(bound):
             amp, bound, progress = _delta_tidy(tidy(t.amp)), list(t.bound), True
             continue
-        for b in bound:
+        ready = [b for b in _inner_first(bound) if _summable(b, bound, limits)]
+        for b in ready:
             if b.symbol not in amp.free_symbols:
                 done = amp * (b.hi - b.lo + 1)
             else:
@@ -3773,15 +4192,18 @@ def _close_bounded(
                 if done is None:
                     done = _bit_character(amp, b, limits)
                 if done is None:
-                    done = _digit_character(amp, b)
+                    done = _digit_character(amp, b, bound)
+                if done is None:
+                    done = _power_sum(amp, b)
             if done is not None:
                 amp = _delta_tidy(tidy(done))
                 bound.remove(b)
                 progress = True
                 break
-        found = _digit_product(amp, bound, limits) if not progress else None
+        found = _digit_product(amp, ready, limits) if not progress else None
         if found is not None:
-            amp, bound, progress = _delta_tidy(tidy(found[0])), found[1], True
+            kept = [b for b in bound if b not in ready or b in found[1]]
+            amp, bound, progress = _delta_tidy(tidy(found[0])), kept, True
     parts = _split_factors(amp, {b.symbol for b in bound}) if bound else None
     if parts is not None:
         done = _close(parts, bound, limits, digits_ok)
@@ -3795,11 +4217,11 @@ def _close_bounded(
         if done is not None:
             return done
     for b in bound:
-        done = _geometric_any(amp, b)
+        done = _geometric_any(amp, b) if _summable(b, bound, limits) else None
         if done is not None:
             rest = [x for x in bound if x is not b]
             return _close(_delta_tidy(tidy(done)), rest, limits, digits_ok)
-    for b in bound:
+    for b in _inner_first(bound):
         amp = sympy.Sum(amp, (b.symbol, b.lo, b.hi))
     return amp
 
@@ -4007,11 +4429,13 @@ def _pinned(
             pick = _solve_xor(lhs, rhs, bound, w, d) or _solve_xor(rhs, lhs, bound, w, d)
         if pick is None:
             pick = (
-                _solve_ladder(lhs, rhs, bound, w, d)
+                _solve_alike(lhs, rhs, bound, w, d)
+                or _solve_ladder(lhs, rhs, bound, w, d)
                 or _solve_ladder(rhs, lhs, bound, w, d)
-                or _solve_alike(lhs, rhs, bound, w, d)
             )
-        if pick is not None:
+        if pick is not None and not any(
+            _holds(b, pick[0]) and b.symbol in pick[1].free_symbols for b in bound
+        ):
             sym, val = pick
             mapping = {sym: val}
             amp = amp.xreplace(mapping)
@@ -4021,7 +4445,11 @@ def _pinned(
             ]
             waiting = []
             deltas = [e.xreplace(mapping) for e in deltas]
-            bound = [x for x in bound if x.symbol != sym]
+            bound = [
+                Bound(x.symbol, x.lo.xreplace(mapping), x.hi.xreplace(mapping))
+                for x in bound
+                if x.symbol != sym
+            ]
             continue
         if lhs.is_Integer and rhs.is_Integer:
             return sympy.S.Zero, []
@@ -4282,6 +4710,10 @@ def joined(d: Distribution, layout: State) -> Distribution:
             b.symbol: b
             for b in br.free
             if sum(1 for r in regs if b.symbol in sympy.sympify(r).free_symbols) == 1
+            and any(
+                r == b.symbol and b.lo == 0 and same(b.hi + 1, layout.levels(k))
+                for k, r in enumerate(regs)
+            )
         }
         runs: list[list[int]] = []
         for k, v in enumerate(regs):
@@ -4427,7 +4859,8 @@ def _injective_distribution(s: State) -> Distribution | None:
     if used != syms:
         return None
     weight = _abs2(t.amp)
-    norm = _simp(_close(weight, list(t.bound), {}))
+    twin = fresh(t)
+    norm = _simp(_close(_abs2(twin.amp), list(twin.bound), {}))
     if norm == 0:
         return None
     prob = real_form(_delta_tidy(tidy(weight / norm)))
@@ -4521,15 +4954,51 @@ def _integer_parts(u: Expr, m: Expr) -> Iterator[tuple[Expr, Expr]]:
         yield whole, expand(u - m * whole)
 
 
+def _unread_first(bound: Sequence[Bound], value: Expr) -> list[Bound]:
+    """``bound`` with each pair of nested ranges ``j in a..b``, ``k in c..j+s`` or
+    ``k in j+s..c``, k read by ``value`` and j not, written as k over its joint range and j
+    over a range that depends on k."""
+    out = list(bound)
+    for j in bound:
+        inner = [b for b in out if _holds(b, j.symbol)]
+        if (
+            j.symbol in value.free_symbols
+            or len(inner) != 1
+            or any(_holds(b, inner[0].symbol) for b in out)
+        ):
+            continue
+        (k,) = inner
+        low, high = expand(k.lo - j.symbol), expand(k.hi - j.symbol)
+        with ranged({b.symbol: (b.lo, b.hi) for b in out if b is not k}):
+            if j.symbol not in k.lo.free_symbols | high.free_symbols:
+                if not _reaches(k.lo - high, j.lo):
+                    continue
+                wide = Bound(k.symbol, k.lo, expand(j.hi + high))
+                tail = Bound(j.symbol, expand(k.symbol - high), j.hi)
+            elif j.symbol not in k.hi.free_symbols | low.free_symbols:
+                if not _reaches(j.hi, k.hi - low):
+                    continue
+                wide = Bound(k.symbol, expand(j.lo + low), k.hi)
+                tail = Bound(j.symbol, j.lo, expand(k.symbol - low))
+            else:
+                continue
+        out = [wide if b is k else tail if b.symbol == j.symbol else b for b in out]
+    return out
+
+
 def map_outcomes(d: Distribution, fn: Callable[[Expr], Expr]) -> Distribution:
     """The distribution of ``fn(value)``: indices the new values no longer depend on summed
     out, equal outcomes merged."""
     out: list[Branch] = []
     for br in d.branches:
         value = settle(sympy.sympify(fn(br.value)), br.free)
-        prob, free = br.prob, list(br.free)
-        for b in list(free):
+        prob, free = br.prob, _unread_first(br.free, value)
+        for b in _inner_first(free):
             if b.symbol not in value.free_symbols:
+                if not _summable(b, free):
+                    raise PathSumError(
+                        f"cannot sum over {b.symbol.name}: the range of another index depends on it"
+                    )
                 prob = _close(prob, [b], {x.symbol: x.hi + 1 for x in free if x.lo == 0})
                 free.remove(b)
         prob = _delta_tidy(tidy(prob))
@@ -5156,6 +5625,8 @@ def _linear_inverse(e: Expr, u: sympy.Symbol, width: Expr) -> Callable[[Expr], E
     c, scale = _without_powers(c)
     if not _zero_or_one(c):
         return None
+    if scale == 1 and isinstance(moved, xor):
+        return _controlled_ladder_inverse(c, moved, u, _xor_of(fixed), width)
     ends = _ladder_window(scale * moved, u, width)
     if ends is None:
         return None
@@ -5167,6 +5638,35 @@ def _linear_inverse(e: Expr, u: sympy.Symbol, width: Expr) -> Callable[[Expr], E
         return xor(v, c * xor(v, _ladder(v, *ends, width)))
 
     return controlled
+
+
+def _controlled_ladder_inverse(
+    c: Expr, moved: Expr, u: sympy.Symbol, fixed: Expr, width: Expr
+) -> Callable[[Expr], Expr] | None:
+    """The inverse of ``u -> u xor fixed xor c moved`` for ``moved = y xor xorladder(y)`` with
+    ``y = u xor h``, h free of u."""
+    leaves = _xor_leaves(moved)
+    found = [n for n, x in enumerate(leaves) if isinstance(x, xorladder)]
+    if len(found) != 1:
+        return None
+    n = found[0]
+    y, k, lo, hi = leaves[n].args
+    parts = _xor_leaves(y)
+    h = _xor_of([v for v in parts if v != u])
+    if (
+        parts.count(u) != 1
+        or u in h.free_symbols
+        or _xor_of(leaves[:n] + leaves[n + 1 :]) != y
+        or not (_reaches(k, sympy.S.One) or _reaches(-k, sympy.S.One))
+        or not _reaches(width - hi, sympy.S.Zero)
+    ):
+        return None
+
+    def back(v: Expr) -> Expr:
+        z = _xor_of([v, fixed, h])
+        return _xor_of([z, c * _unladder(z, k, lo, hi, width), h])
+
+    return back
 
 
 def _ladder_window(e: Expr, u: sympy.Symbol, width: Expr) -> tuple[Expr, Expr, Expr] | None:
@@ -5194,8 +5694,11 @@ def _without_powers(c: Expr) -> tuple[Expr, Expr]:
 
 def _zero_or_one(c: Expr) -> bool:
     """Whether ``c`` is known to be 0 or 1 over the running :func:`ranged` scope."""
-    if c.is_Mul:
+    if c.is_Mul or isinstance(c, xor):
         return all(map(_zero_or_one, c.args))
+    if c.is_Add:
+        rest = expand(1 - c)
+        return not rest.is_Add and _zero_or_one(rest)
     if c.is_Integer or isinstance(c, bit):
         return isinstance(c, bit) or int(c) in (0, 1)
     if isinstance(c, sympy.Mod):
@@ -5302,9 +5805,12 @@ def _bit_of(v: Expr, s: Expr, width: Expr | None) -> Expr:
     return bit(v, s)
 
 
-def _split_ladder(k: int, flips: Sequence[_Flip], lo: Expr, hi: Expr) -> tuple[_Flip | None, int]:
-    """The flip of register k that reads bits it flipped before, moving in step with them, and
-    how many there are."""
+def _split_ladder(
+    k: int, flips: Sequence[_Flip], lo: Expr, hi: Expr
+) -> tuple[_Flip | None, list[_Flip]]:
+    """The flip of register k that reads bits it flipped before and moves in step with them, and
+    the terms it stands for, equal but for the constant bits that multiply them; no flip where
+    those terms have no common form."""
     carry = [
         f
         for f in flips
@@ -5313,22 +5819,25 @@ def _split_ladder(k: int, flips: Sequence[_Flip], lo: Expr, hi: Expr) -> tuple[_
         and not _untouched(f.moving[1:], (f.t, f.dt), lo, hi)
     ]
     if not carry:
-        return None, 0
+        return None, []
     f = carry[0]
     _, a, s = cast("tuple[int, Expr, int]", f.moving)
-    if f.consts or s != f.dt or not _reaches(s * (f.t - a), sympy.S.One):
-        return None, len(carry)
-    return f, len(carry)
+    alike = all((g.t, g.dt, g.moving) == (f.t, f.dt, f.moving) for g in carry)
+    if not alike or s != f.dt or not _reaches(s * (f.t - a), sympy.S.One):
+        return None, carry
+    return f, carry
 
 
 @dataclass
 class _FlipPlan:
     """The closed form of the flips of one register: those ``inside`` are xored in before the
-    ladder ``(k, low, high)``, those ``outside`` after it."""
+    ladder ``(k, low, high)``, taken where the products of bits in ``control`` add up to an odd
+    number, those ``outside`` after it."""
 
     inside: list[_Flip]
     outside: list[_Flip]
     ladder: tuple[Expr, Expr, Expr] | None
+    control: list[tuple[tuple[int, Expr], ...]] = field(default_factory=list)
 
 
 def _plan_flips(
@@ -5338,15 +5847,15 @@ def _plan_flips(
     any flip reaches it, or is carried by the only ladder of its register."""
     out = {}
     for k, mine in flips.items():
-        chain, count = _split_ladder(k, mine, lo, hi)
-        if count > 1 or (count and chain is None):
+        chain, carry = _split_ladder(k, mine, lo, hi)
+        if carry and chain is None:
             raise PathSumError(
                 f"register {k} reads bits it changed earlier in the loop, with no closed form"
             )
         plan = _FlipPlan([], [], None)
         for f in mine:
             reads = [(r, (s, 0)) for r, s in f.consts]
-            if f.moving is not None and f is not chain:
+            if f.moving is not None and f not in carry:
                 reads.append((f.moving[0], f.moving[1:]))
             for r, at in reads:
                 if any(not _untouched(at, (g.t, g.dt), lo, hi) for g in flips.get(r, ())):
@@ -5358,7 +5867,7 @@ def _plan_flips(
         if chain is not None:
             _, a, s = cast("tuple[int, Expr, int]", chain.moving)
             for f in mine:
-                if f is chain:
+                if f in carry:
                     continue
                 if _untouched((a, s), (f.t, f.dt), lo, hi):
                     plan.outside.append(f)
@@ -5375,6 +5884,7 @@ def _plan_flips(
             if _reaches(high - cast(Expr, bits[k]), sympy.S.Zero):
                 high = cast(Expr, bits[k])
             plan.ladder = expand(chain.t - a), low, high
+            plan.control = [f.consts for f in carry]
         for f in mine:
             if f.moving is not None and f.dt and f.dt != f.moving[2]:
                 raise PathSumError(f"register {k} takes bits in reversed order in the loop")
@@ -5382,22 +5892,38 @@ def _plan_flips(
     return out
 
 
-def _flips_fit(
-    flips: dict[int, list[_Flip]], bits: Sequence[Expr | None], lo: Expr, hi: Expr
-) -> bool:
-    """Whether every place flipped or read for j over ``lo..hi`` is known to lie in its
-    register."""
+def _misfit(
+    flips: dict[int, list[_Flip]],
+    bits: Sequence[Expr | None],
+    j: sympy.Symbol,
+    lo: Expr,
+    hi: Expr,
+) -> str | None:
+    """The first bit flipped or read for j over ``lo..hi`` that is not known to lie in its
+    register, in words; None without one."""
     for k, mine in flips.items():
+        size = cast(Expr, bits[k])
         for f in mine:
-            low, high = _span_of(f.t, f.dt, lo, hi)
-            reads = [s for _, s in f.consts]
+            places = [("flips", k, f.t, f.dt), *(("reads", r, s, 0) for r, s in f.consts)]
             if f.moving is not None:
-                reads.append(_span_of(*f.moving[1:], lo, hi)[0])
-            if not all(_reaches(x, sympy.S.Zero) for x in (low, *reads)):
-                return False
-            if not _reaches(cast(Expr, bits[k]) - high, sympy.S.One):
-                return False
-    return True
+                places.append(("reads", *f.moving))
+            for verb, r, a, s in places:
+                low, high = _span_of(a, s, lo, hi)
+                place = f"the loop {verb} bit {expand(a + s * j)} of register {r}"
+                if not _reaches(low, sympy.S.Zero):
+                    at = f", bit {low} at {j} = {lo if s >= 0 else hi}" if s else ""
+                    return f"{place}{at}; it is not known to be at least 0"
+                if verb == "flips" and not _reaches(size - high, sympy.S.One):
+                    at = f", bit {high} at {j} = {hi if s >= 0 else lo}" if s else ""
+                    return f"{place}{at}; it is not known to be below the {size} bits it has"
+    return None
+
+
+def _odd(values: Sequence[Expr]) -> Expr:
+    """The parity of the sum of ``values``, each 0 or 1."""
+    if len(values) == 2 and sympy.S.One in values:
+        return expand(1 - next((v for v in values if v != 1), sympy.S.One))
+    return _xor_of(values)
 
 
 def _flipped(
@@ -5485,8 +6011,9 @@ def fold(
             f"the range {lo}..={hi} may have a negative length; bound its symbols with assume"
         )
     plans = _plan_flips(flips, bits, lo, hi)
-    if not inner and not _flips_fit(flips, bits, lo, hi):
-        raise PathSumError("the loop flips or reads a bit not known to lie in its register")
+    outside = None if inner else _misfit(flips, bits, j, lo, hi)
+    if outside is not None:
+        raise PathSumError(outside)
     terms = []
     for term in cur.terms:
         fixed = {
@@ -5498,7 +6025,14 @@ def fold(
                 for f in plan.inside:
                     kets[k] = _xor_masks(kets[k], _flipped(f, term.kets, bits, lo, hi))
                 if plan.ladder is not None:
-                    kets[k] = _ladder(kets[k], *plan.ladder, bits[k])
+                    c = _odd(
+                        [
+                            sympy.Mul(*(_bit_of(term.kets[r], s, bits[r]) for r, s in consts))
+                            for consts in plan.control
+                        ]
+                    )
+                    done = _ladder(kets[k], *plan.ladder, bits[k])
+                    kets[k] = done if c == 1 else xor(kets[k], c * xor(kets[k], done))
                 for f in plan.outside:
                     kets[k] = _xor_masks(kets[k], _flipped(f, term.kets, bits, lo, hi))
         for k, (g, modulus, guarded) in updates.items():

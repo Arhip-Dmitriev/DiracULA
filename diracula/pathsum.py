@@ -4650,7 +4650,8 @@ def _born(s: State, prob: Expr, zs: Sequence[sympy.Symbol]) -> Distribution:
         grouped[key] = grouped.get(key, sympy.S.Zero) + rest
     folded: dict[tuple[tuple[int, Expr], ...], list[tuple[Expr, Expr]]] = {}
     for key in sorted(grouped, key=len, reverse=True):
-        cover = next((c for c in grouped if len(c) < len(key) and set(c) <= set(key)), None)
+        covers = [c for c in grouped if len(c) < len(key) and set(c) <= set(key)]
+        cover = min(covers, key=len, default=None)
         if cover is None:
             continue
         delta = sympy.Mul(*(sympy.KroneckerDelta(zs[k], v) for k, v in key if (k, v) not in cover))

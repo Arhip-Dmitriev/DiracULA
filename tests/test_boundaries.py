@@ -17,11 +17,13 @@ power of 2), against sums written out in Python."""
 from __future__ import annotations
 
 import cmath
+import itertools
 from collections.abc import Callable
 
 import pytest
 import sympy
 
+from diracula import pathsum as P
 from diracula.lang import Interpreter
 
 
@@ -213,3 +215,19 @@ class TestPhases:
         )
         first, second = cmath.exp(1j * cmath.pi * k / 12), cmath.exp(1j * cmath.pi * (3 - s) / 12)
         assert abs(got - first * cmath.cos(1) - second * cmath.sin(1)) < 1e-9
+
+
+class TestMeasurement:
+    def test_nested_condition_sets_of_a_distribution(self) -> None:
+        delta = sympy.KroneckerDelta
+        a, b = sympy.symbols("a b", cls=sympy.Dummy, integer=True, nonnegative=True)
+        one = sympy.Integer(1)
+        prob = sympy.Rational(1, 16) + delta(b, 0) / 8 + delta(a, 0) * delta(b, 0) / 2
+        dist = P._born(P.basis_kets([a, b], [one, one], [2 * one, 2 * one]), prob, [a, b])
+        got: dict[int, float] = {}
+        for br in dist.branches:
+            for point in itertools.product(range(2), repeat=len(br.free)):
+                free = {x.symbol: sympy.Integer(k) for x, k in zip(br.free, point, strict=True)}
+                v = int(br.value.xreplace(free))
+                got[v] = got.get(v, 0) + float(br.prob.xreplace(free))
+        assert got == {0: 11 / 16, 1: 1 / 16, 2: 3 / 16, 3: 1 / 16}

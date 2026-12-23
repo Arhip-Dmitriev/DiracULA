@@ -2,7 +2,10 @@
 Copyright 2026 Arkhip A. Dmitriev
 Licensed under the Apache License, Version 2.0.
 -/
-import Mathlib
+import Mathlib.Tactic
+import Mathlib.Analysis.SpecialFunctions.Pow.Real
+import Mathlib.RingTheory.RootsOfUnity.Complex
+import Mathlib.Data.List.GetD
 
 /-!
 # Roots and phases

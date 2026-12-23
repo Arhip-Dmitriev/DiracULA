@@ -2,7 +2,9 @@
 Copyright 2026 Arkhip A. Dmitriev
 Licensed under the Apache License, Version 2.0.
 -/
-import Mathlib
+import Mathlib.Tactic
+import Mathlib.NumberTheory.ModularForms.JacobiTheta.OneVariable
+import Mathlib.Analysis.Normed.Group.Tannery
 
 /-!
 # The quadratic Gauss sum

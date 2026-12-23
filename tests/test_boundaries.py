@@ -24,6 +24,7 @@ import pytest
 import sympy
 
 from diracula import pathsum as P
+from diracula.embed import Program
 from diracula.lang import Interpreter
 
 
@@ -203,6 +204,16 @@ var r = <w|q>"""
         interp = Interpreter(style="latex")
         out = interp.execute(f"var n\n|s> = sum(x in 0..2^n){{ {weight} |x> }}\nshow(|s>)")
         assert out.startswith("$") and "^{2}" in out
+
+
+class TestEmbedding:
+    def test_assumptions_hold_in_python_operations(self) -> None:
+        ula = Program()
+        n = ula.var("n")
+        ula("assume n >= 1")
+        assert (ula.bra(0) ** n | (ula.ket(1) ** n)).sympy() == 0
+        ula.s = ula.ket(1) ** n
+        assert (ula.bra(0) ** n | ula.s).sympy() == 0
 
 
 class TestPhases:

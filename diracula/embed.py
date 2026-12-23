@@ -33,16 +33,30 @@ distribution and leaves the named state as the mixture of its outcomes.
 from __future__ import annotations
 
 import os
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import sympy  # type: ignore[import-untyped]  # sympy ships no py.typed marker
 
 from diracula import display as D
 from diracula import lang as L
+from diracula import operators as O
 from diracula import pathsum as P
 
 _OWN = frozenset({"_interp", "_count"})
+
+
+@contextmanager
+def _facts(interp: L.Interpreter) -> Iterator[None]:
+    """A scope in which the assume statements and registers of ``interp`` hold."""
+    with (
+        P.divisible(interp._divisibility()),
+        P.ranged(interp._ranges()),
+        P.registers(interp.registers),
+        O.real_ranged(interp._real_ranges()),
+    ):
+        yield
 
 
 class _BraOp:
@@ -72,15 +86,16 @@ class Value:
             a, b = b, a
         interp = self.program._interp
         try:
-            if op == "|" and isinstance(a, _BraOp):
-                if isinstance(b, P.Operator):
-                    return self._wrap(_BraOp(a.bra, P.Compose((a.op, b))))
-                return self._wrap(interp._juxt(a.bra, interp._juxt(a.op, b)))
-            if op == "|" and isinstance(a, P.State) and a.bra and isinstance(b, P.Operator):
-                return self._wrap(_BraOp(a, b))
-            if op == "|":
-                return self._wrap(interp._juxt(a, b))
-            return self._wrap(interp._binary(op, a, b))
+            with _facts(interp):
+                if op == "|" and isinstance(a, _BraOp):
+                    if isinstance(b, P.Operator):
+                        return self._wrap(_BraOp(a.bra, P.Compose((a.op, b))))
+                    return self._wrap(interp._juxt(a.bra, interp._juxt(a.op, b)))
+                if op == "|" and isinstance(a, P.State) and a.bra and isinstance(b, P.Operator):
+                    return self._wrap(_BraOp(a, b))
+                if op == "|":
+                    return self._wrap(interp._juxt(a, b))
+                return self._wrap(interp._binary(op, a, b))
         except P.PathSumError as exc:
             raise L.LangError(str(exc)) from exc
 
@@ -251,7 +266,8 @@ class Program:
         if isinstance(node, L.Braket) and not node.bra:
             content = node.content.strip()
             name = content if content in self._interp.states else None
-        return Value(self, self._interp._eval(node, L.Ctx()), name)
+        with _facts(self._interp):
+            return Value(self, self._interp._eval(node, L.Ctx()), name)
 
     def __setitem__(self, target: str, value: object) -> None:
         """``|name>``, ``<name|`` or a bare name assigned a value."""
@@ -272,7 +288,8 @@ class Program:
         if name in interp.ops:
             return Value(self, interp.ops[name])
         if name in interp.values:
-            return Value(self, interp._name(name, L.Ctx()))
+            with _facts(interp):
+                return Value(self, interp._name(name, L.Ctx()))
         if name in L._CONSTANTS:
             return Value(self, L._CONSTANTS[name])
         if name in interp.funcs:
@@ -311,7 +328,8 @@ class Program:
         if any(w is None for w in raw.widths):
             raise L.LangTypeError(f"cannot infer every register width of |{name}>")
         state = L._flex(raw, ())
-        interp.states[name] = P.simplify(P.dagger(state) if bra else state)
+        with _facts(interp):
+            interp.states[name] = P.simplify(P.dagger(state) if bra else state)
         interp._record("opaque", name, (), interp.states[name], "a state assigned from Python")
 
     def _raw(self, value: object) -> object:
@@ -360,7 +378,8 @@ class Program:
             self._count += 1
             name = f"_m{self._count}"
             self._state(name, state, bra=False)
-        return Value(self, self._interp._measure(L.Braket(name, False)))
+        with _facts(self._interp):
+            return Value(self, self._interp._measure(L.Braket(name, False)))
 
     def render(self, *values: object, style: str = "unicode") -> str:
         """The values in a display style, one line each."""
@@ -372,7 +391,8 @@ class Program:
             if isinstance(v, Value) and v.name is not None:
                 label = self._interp._label("ket", v.name)
             entries.append((label, self._raw(v)))
-        return self._interp.render(entries, style)
+        with _facts(self._interp):
+            return self._interp.render(entries, style)
 
     def show(self, *values: object, style: str = "unicode") -> None:
         """Prints the values in a display style."""

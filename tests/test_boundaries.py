@@ -323,6 +323,8 @@ class TestMeasurement:
                 v = int(br.value.xreplace(free))
                 got[v] = got.get(v, 0) + float(br.prob.xreplace(free))
         assert got == {0: 11 / 16, 1: 1 / 16, 2: 3 / 16, 3: 1 / 16}
+
+
 class TestScalarSums:
     @pytest.mark.parametrize(
         ("lo", "hi", "body", "term"),
@@ -342,6 +344,8 @@ class TestScalarSums:
 
         source = f"var n, m\nvar r = sum(j in {lo}..{hi}){{ {body} }}"
         agrees(source, total, grid(n=range(5), m=range(4)))
+
+
 class TestComparisons:
     def test_roots_of_complex_symbols_stay_apart(self) -> None:
         interp = Interpreter()
@@ -350,6 +354,8 @@ class TestComparisons:
             "show(|p> == |q>)"
         )
         assert "true" not in out
+
+
 class TestRangeWidths:
     @pytest.mark.parametrize("size", ["2^(n/2)", "n*2^m"])
     def test_a_width_that_may_be_no_integer(self, size: str) -> None:
@@ -363,6 +369,8 @@ class TestRangeWidths:
         source = f"var n\n{fact}\n|s> = sum(x in 0..{size}){{ |x> }}\nvar r = <s|s>"
         for n in (0, 2, 4):
             assert value(source, n=n) == 2 ** (n // 2 if fact else n * (n - 1) // 2)
+
+
 class TestLoops:
     def test_operators_applied_in_place(self) -> None:
         head = "var n\n|p> = |+> @ |0>^@n\ngate B = |c>|x> -> |c>|x xor c*2^j>\nfor j in 0..n "

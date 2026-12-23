@@ -323,3 +323,22 @@ class TestMeasurement:
                 v = int(br.value.xreplace(free))
                 got[v] = got.get(v, 0) + float(br.prob.xreplace(free))
         assert got == {0: 11 / 16, 1: 1 / 16, 2: 3 / 16, 3: 1 / 16}
+class TestScalarSums:
+    @pytest.mark.parametrize(
+        ("lo", "hi", "body", "term"),
+        [
+            ("0", "n-1", "1", lambda j, m: 1),
+            ("2", "n", "2^j", lambda j, m: 2**j),
+            ("m", "n", "j", lambda j, m: j),
+            ("0", "n", "sum(k in 0..j-1){ 1 }", lambda j, m: max(0, j - 1)),
+        ],
+    )
+    def test_a_range_of_negative_length_is_empty(
+        self, lo: str, hi: str, body: str, term: Callable[[int, int], int]
+    ) -> None:
+        def total(n: int, m: int) -> int:
+            first, last = ({"n": n, "m": m, "n-1": n - 1}.get(x, x) for x in (lo, hi))
+            return sum(term(j, m) for j in range(int(first), int(last)))
+
+        source = f"var n, m\nvar r = sum(j in {lo}..{hi}){{ {body} }}"
+        agrees(source, total, grid(n=range(5), m=range(4)))

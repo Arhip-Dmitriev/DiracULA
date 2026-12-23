@@ -3225,6 +3225,9 @@ class Interpreter:
     def _mul(self, a: object, b: object) -> object:
         if isinstance(a, sympy.Basic) and isinstance(b, sympy.Basic):
             return a * b
+            running = [v.bound for v in ctx.locals.values() if v.bound is not None]
+            if not P._summable(b, running):
+                hi = lo - 1 + sympy.Max(0, P.expand(hi - lo + 1))
         if isinstance(a, sympy.Basic):
             a, b = b, a
         if isinstance(b, sympy.Basic):

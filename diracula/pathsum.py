@@ -3372,7 +3372,15 @@ def _digit_group(
 def _digit_entry(v: Expr) -> Expr:
     """A one-position sum in lowest terms, 0 when it vanishes."""
     v = expand(v)
-    return sympy.S.Zero if v == 0 or sympy.simplify(v) == 0 else v
+    if v.is_number:
+        return sympy.S.Zero if _is_zero_number(v) else v
+    return sympy.S.Zero if sympy.simplify(v) == 0 else v
+
+
+def _is_zero_number(v: Expr) -> bool:
+    """Whether the number ``v`` is 0, by its canonical or simplified form."""
+    short = circular.canonical(v)
+    return bool((sympy.simplify(sympy.expand_complex(v)) if short is None else short) == 0)
 
 
 def _digit_form(
@@ -3412,20 +3420,25 @@ def _digit_form(
     def unit(*at: int) -> tuple[int, ...]:
         return tuple(int(k in at) for k in range(len(free)))
 
-    first = table[zero]
-    single = [table[unit(i)] / first for i in range(len(free))]
-    pairs = {
-        (i, j): table[unit(i, j)] / (first * single[i] * single[j])
-        for i in range(len(free))
-        for j in range(i)
-    }
     if not all(v.is_number for v in table.values()):
         return None
+    first = table[zero]
+    ones = [table[unit(i)] for i in range(len(free))]
+    both = {(i, j): table[unit(i, j)] for i in range(len(free)) for j in range(i)}
     for k, v in table.items():
-        model = first * sympy.Mul(*(r**x for r, x in zip(single, k, strict=True)))
-        model *= sympy.Mul(*(r ** (k[i] * k[j]) for (i, j), r in pairs.items()))
-        if v != model and sympy.simplify(sympy.expand_complex(v - model)) != 0:
+        power: dict[Expr, int] = {v: 1}
+        for e, x in (
+            (first, sum(k) - 1 - sum(k[i] * k[j] for i, j in both)),
+            *((e, x * (sum(k) - x - 1)) for e, x in zip(ones, k, strict=True)),
+            *((e, -k[i] * k[j]) for (i, j), e in both.items()),
+        ):
+            power[e] = power.get(e, 0) + x
+        over = sympy.Mul(*(e**x for e, x in power.items() if x > 0))
+        under = sympy.Mul(*(e**-x for e, x in power.items() if x < 0))
+        if over != under and not _is_zero_number(over - under):
             return None
+    single = [e / first for e in ones]
+    pairs = {(i, j): e * first / (ones[i] * ones[j]) for (i, j), e in both.items()}
     out = first**reg.w
     for r, u in zip(single, free, strict=True):
         out *= _digit_ratio(r) ** reg.count(u)
@@ -3436,7 +3449,10 @@ def _digit_form(
 
 def _digit_ratio(r: Expr) -> Expr:
     """A quotient of one-position sums simplified."""
-    return sympy.S.One if sympy.simplify(r - 1) == 0 else sympy.radsimp(sympy.simplify(r))
+    over, under = r.as_numer_denom()
+    if _is_zero_number(over - under):
+        return sympy.S.One
+    return sympy.radsimp(sympy.simplify(r))
 
 
 def _bit_counts(table: dict[tuple[int, ...], Expr], free: Sequence[Expr], reg: _Digits) -> Expr:

@@ -967,6 +967,34 @@ def _range_width(lo: sympy.Expr, hi: sympy.Expr, d: sympy.Expr) -> sympy.Expr:
     return w
 
 
+def _outer_bounds(b: P.Bound, ctx: Ctx) -> list[P.Bound]:
+    """The running sums' ranges the range of ``b`` depends on, directly or through another."""
+    out: list[P.Bound] = []
+    held = b.lo.free_symbols | b.hi.free_symbols
+    for x in reversed([v.bound for v in ctx.locals.values() if v.bound is not None]):
+        if x.symbol in held:
+            out.append(x)
+            held |= x.lo.free_symbols | x.hi.free_symbols
+    return out
+
+
+def _index_width(b: P.Bound, d: sympy.Expr, explicit: bool, ctx: Ctx) -> sympy.Expr:
+    """The digits of base ``d`` of a register over the range of ``b``: one under an explicit
+    dimension that holds the range, for a range that depends on other sums."""
+    outer = _outer_bounds(b, ctx)
+    if not outer:
+        return _range_width(b.lo, b.hi, d)
+    top = P.nested_top(b, outer)
+    if top is not None and explicit and P.holds_values(d, top):
+        return sympy.Integer(1)
+    if top is None or not (top.is_Integer and d.is_Integer):
+        raise LangTypeError(
+            "cannot infer the register width of an index whose range depends on another sum; "
+            "give the ket a dimension |v>_d that holds it"
+        )
+    return _concrete_width(int(top), int(d))
+
+
 @dataclass(frozen=True, eq=False)
 class _Flex(P.State):
     """A state whose ``flex`` registers come from literal kets without ``_d``."""
@@ -1018,6 +1046,18 @@ def _relayout(s: P.State, k: int, w: sympy.Expr | None, d: sympy.Expr | None) ->
     return _Flex(widths, s.terms, s.bra, dims, _flags(s))
 
 
+def _settled(s: P.State, d: sympy.Expr | None = None) -> P.State:
+    """``s`` with each register of unknown width as the fewest digits of base ``d``, 2 by
+    default, that hold its values, where :func:`diracula.pathsum.filled_width` finds them."""
+    for k, w in enumerate(s.widths):
+        if w is None and s.dims[k] is None:
+            base = P.TWO if d is None else d
+            least = P.filled_width(s, k, base)
+            if least is not None:
+                s = _relayout(s, k, least, base)
+    return s
+
+
 def _merged(s: P.State) -> tuple[sympy.Expr, sympy.Expr] | None:
     """``(total width, dimension)`` of a state with resolved widths and one dimension."""
     d = s.uniform_dim()
@@ -1026,10 +1066,27 @@ def _merged(s: P.State) -> tuple[sympy.Expr, sympy.Expr] | None:
     return sympy.Add(*s.widths), d
 
 
+def _beside_digit(s: P.State, digit: P.State, k: int) -> tuple[P.State, P.State]:
+    """``s``, a sum whose register k has no known width, and the literal ``digit`` with register
+    k in one layout; LangTypeError when the values of ``s`` give no width."""
+    if not any(t.bound for t in s.terms):
+        return s, digit
+    s = _settled(s)
+    if s.widths[k] is None:
+        raise LangTypeError("cannot infer a register width; give the ket a dimension |v>_d")
+    return s, _relayout(digit, k, s.widths[k], s.dims[k])
+
+
 def _unify(a: P.State, b: P.State) -> tuple[P.State, P.State, list[bool]]:
     """``a`` and ``b`` with flexible registers raised to their counterpart's layout, the
     lower dimension giving way; and the registers that stay flexible. A lone flexible register
     against several registers takes their joint width."""
+    if len(a.widths) == len(b.widths):
+        for k in range(len(a.widths)):
+            if a.widths[k] is None and P.same(b.widths[k], 1) and _flags(b)[k]:
+                a, b = _beside_digit(a, b, k)
+            elif b.widths[k] is None and P.same(a.widths[k], 1) and _flags(a)[k]:
+                b, a = _beside_digit(b, a, k)
     if len(a.widths) != len(b.widths):
         for one, many in ((a, b), (b, a)):
             if len(one.widths) == 1 and _flags(one)[0] and _merged(many) is not None:
@@ -1138,6 +1195,7 @@ class Interpreter:
         self.rng = np.random.default_rng(seed)
         self.args = tuple(args)
         self.assumptions: list[sympy.Basic] = []
+        self.registers: dict[sympy.Symbol, tuple[sympy.Expr, sympy.Expr]] = {}
         self.values: _Table = _Table()
         self.sugar: list[tuple[str, sympy.Expr]] = []
         self.funcs: _Table = _Table()
@@ -1231,6 +1289,7 @@ class Interpreter:
                 with (
                     P.divisible(self._divisibility()),
                     P.ranged(self._ranges()),
+                    P.registers(self.registers),
                     O.real_ranged(self._real_ranges()),
                 ):
                     O.NOTES.clear()
@@ -2585,11 +2644,12 @@ class Interpreter:
                 f"cannot assign a {'bra' if value.bra else 'ket'} to "
                 f"{'a bra' if want_bra else 'a ket'} name"
             )
+        dim = self._dim(head.dim, Ctx())
+        value = _settled(value, dim)
         if any(w is None for w in value.widths):
             raise LangTypeError(
                 "cannot infer every register width; use a sum range or |v> inside a gate"
             )
-        dim = self._dim(head.dim, Ctx())
         if dim is not None:
             for k, flexible in enumerate(_flags(value)):
                 if flexible and not P.same(value.dims[k], dim):
@@ -2809,6 +2869,8 @@ class Interpreter:
         if dim is None and local is not None and local.dim is not None:
             dim = local.dim
         literal = local is None or (local.width is None and local.bound is None)
+        if local is not None and local.bound is not None and _outer_bounds(local.bound, ctx):
+            literal = local.width is None
         if dim is None and not ctx.body and literal:
             if value.is_Integer:
                 return _flex(P.basis(value, sympy.Integer(1), _least_dim(int(value), 1)), [True])
@@ -2819,7 +2881,7 @@ class Interpreter:
         if local is not None and local.width is not None:
             width = local.width
         elif local is not None and local.bound is not None:
-            width = _range_width(local.bound.lo, local.bound.hi, dim if dim is not None else P.TWO)
+            width = _index_width(local.bound, dim if dim is not None else P.TWO, explicit, ctx)
         elif explicit:
             width = sympy.Integer(1)
         if width is None and not ctx.body:
@@ -2887,7 +2949,7 @@ class Interpreter:
         if isinstance(a, P.Operator) and isinstance(b, P.State):
             if b.bra:
                 raise LangTypeError("an operator applies to a ket; write U|psi>")
-            b = self._fit_gate(a, b)
+            b = self._fit_gate(a, _settled(b))
             if any(w is None for w in b.widths):
                 raise LangTypeError("cannot infer a register width; give the ket a dimension |v>_d")
             try:

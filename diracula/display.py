@@ -316,6 +316,7 @@ class _Text(StrPrinter):  # type: ignore[misc]
         used = {self._print(x) for x in e.free_symbols}
         body = e.function
         heads = []
+        names: dict[sympy.Basic, sympy.Expr] = {}
         for v, lo, hi in e.limits:
             name = self._print(v)
             while name in used:
@@ -324,10 +325,11 @@ class _Text(StrPrinter):  # type: ignore[misc]
             if name != self._print(v):
                 new = sympy.Symbol(name, integer=True)
                 body = body.xreplace({v: new})
-                v = new
+                names[v] = new
             heads.append((name, lo, hi))
         text = self._print(body)
-        for name, lo, hi in heads:
+        for name, *ends in heads:
+            lo, hi = (x.xreplace(names) for x in ends)
             if self.uni:
                 atomic = body.is_Atom or isinstance(body, (sympy.Function, sympy.Pow))
                 inner = text if atomic and len(heads) == 1 else f"({text})"
@@ -846,7 +848,7 @@ class Renderer:
                 return f"{self.label(label)}{word}"
             return f"{self.label(label)} = {self.expr(value, sympy.Symbol(label.name))}"
         if isinstance(value, sympy.logic.boolalg.Boolean) and not isinstance(
-            value, sympy.logic.boolalg.BooleanAtom
+            value, (sympy.logic.boolalg.BooleanAtom, sympy.Expr)
         ):
             status = "assumed" if any(value == a for a in self.ctx.assumptions) else "open"
             self._record(self.sugar(value))

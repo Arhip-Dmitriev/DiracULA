@@ -108,6 +108,23 @@ var r = <p|V^s|p>"""
         agrees(source, lambda d, s: s % d == 0, grid(d=range(2, 5), s=range(9)))
 
 
+class TestConjugate:
+    def test_delta_of_a_zero_symbol(self) -> None:
+        source = "var w\n|q> = ifelse(w == 0, 1, 0)|0> + |1>\nvar r = <q|q>"
+        agrees(source, lambda w: 2 if w == 0 else 1, grid(w=range(3)))
+
+    def test_case_split_on_a_zero_symbol(self) -> None:
+        agrees(
+            "var w\nvar r = conj(ifelse(w == 0, i, 1))",
+            lambda w: -1j if w == 0 else 1,
+            grid(w=range(3)),
+        )
+
+    def test_power_of_a_projector_at_zero(self) -> None:
+        source = "var k\ngate A = |0><0|\n|p> = A^k |+>\nvar r = <p|p>"
+        agrees(source, lambda k: 1 if k == 0 else 0.5, grid(k=range(3)))
+
+
 class TestUnclosedForms:
     @pytest.mark.parametrize("weight", ["(x%4)^2", "dot(x,3)^2", "floor(x/2)^2", "bit(x,1)^2"])
     def test_powers_of_functions_in_latex(self, weight: str) -> None:

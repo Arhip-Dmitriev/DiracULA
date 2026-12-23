@@ -925,13 +925,33 @@ def add(a: State, b: State) -> State:
 
 
 def conjugate(expr: Expr) -> Expr:
-    """The complex conjugate, with non-negative symbols read as positive."""
+    """The complex conjugate; deltas, conditions, signs and powers of 0 are read as real."""
+    held: dict[sympy.Basic, Expr] = {}
+
+    def hold(x: Expr) -> Expr:
+        if isinstance(x, sympy.Piecewise):
+            value = x.func(*((conjugate(v), c) for v, c in x.args))
+        else:
+            value = x
+        d = sympy.Dummy("h", integer=True) if x.is_integer else sympy.Dummy("h", real=True)
+        held[d] = value
+        return d
+
+    reals = (sympy.KroneckerDelta, sympy.Piecewise, sympy.sign, sympy.Heaviside)
+    expr = sympy.sympify(expr)
+    if expr.has(*reals) or any(x.base == 0 for x in expr.atoms(sympy.Pow)):
+        expr = expr.replace(
+            lambda x: isinstance(x, reals) or (x.is_Pow and x.base == 0), hold, simultaneous=False
+        )
     reps = {
         x: sympy.Dummy(x.name, positive=True, integer=x.is_integer)
         for x in expr.free_symbols
         if x.is_nonnegative and not isinstance(x, sympy.Dummy)
     }
-    return sympy.conjugate(expr.xreplace(reps)).xreplace({v: k for k, v in reps.items()})
+    out = sympy.conjugate(expr.xreplace(reps)).xreplace({v: k for k, v in reps.items()})
+    while any(d in out.free_symbols for d in held):
+        out = out.xreplace(held)
+    return out
 
 
 def dagger(s: State) -> State:

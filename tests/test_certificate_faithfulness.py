@@ -24,7 +24,7 @@ import sympy
 from diracula.embed import Program
 from diracula.lang import Interpreter, LangError
 
-BIT_SUM = "|s> = sum(x in 0..2^n){ (-1)^x |0>_(2^n) }"
+BIT_SUM = "|s> = sum(x in 0..2^n){ ifelse(x == 1, 1, 0) |x>_(2^n) }"
 
 
 def certificate(source: str, name: str, out: Path) -> tuple[str, str]:

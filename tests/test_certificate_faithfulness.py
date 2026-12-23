@@ -76,6 +76,13 @@ class TestHypotheses:
         assert "for " not in line
         assert "(dim_2_n, [([], 1)])" in text
 
+    def test_a_power_shown_as_a_condition_on_its_width(self, tmp_path: Path) -> None:
+        interp = Interpreter()
+        interp.certify_dir = str(tmp_path)
+        out = interp.execute("var n, d\n|q> = ifelse(d^n == 1, 2, 3)|0>_d\nshow(|q>, ascii)")
+        assert "[n = 0]" in out
+        assert "for d >= 2" in interp.certify("q")
+
     def test_an_overlap_that_differs_at_width_zero(self, tmp_path: Path) -> None:
         source = (
             "var n\ngate U = |x>|y> -> |x>|y xor bit(x, 0)>\n|t> = |0>^@n @ |->\n"

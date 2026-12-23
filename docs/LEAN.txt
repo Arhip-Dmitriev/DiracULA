@@ -68,15 +68,15 @@ is also a size, as in 1/sqrt(n) or a sum over 0..n, is a dimension of its own wi
 hypothesis V.ρ.dv k = n. A number raised to a digit sum or to n, such as (1 + e^(i
 pi/4))^popcount(x), is a coefficient atom with the hypothesis V.ρ.atom 2k = cyD M a, its value Σ
 q ω_M^j over the pairs (j, q) of a. The probability of an outcome that reads an index k may need
-its range, stated as RgOK V RG ν with RG the pairs (index, size). A printed value that compares
-a size with 1, such as [d^n = 1], is certified without the hypothesis 1 ≤ n unless an assume
-statement gives it. V.ρ.OK states that every dimension is positive, every coefficient atom is
-nonzero and the atoms come in conjugate pairs (atom 2j + 1 is the conjugate of atom 2j), so that
-a result with complex parameters holds for every nonzero value of them. An integer parameter
-that only multiplies amplitudes is read as a coefficient atom in the same way; a result that
-needs it real has the hypothesis starRingEnd ℂ (V.ρ.atom 2k) = V.ρ.atom 2k for each such
-parameter, under which the exponent of its conjugate atom is moved onto it (realT,
-certify_real_c).
+its range, stated as RgOK V RG ν with RG the pairs (index, size). A printed value that compares a
+size with 1, such as [d^n = 1], shown as [n = 0] where 2 ≤ d (then a hypothesis), is certified
+without the hypothesis 1 ≤ n unless an assume statement gives it. V.ρ.OK states that every
+dimension is positive, every coefficient atom is nonzero and the atoms come in conjugate pairs
+(atom 2j + 1 is the conjugate of atom 2j), so that a result with complex parameters holds for
+every nonzero value of them. An integer parameter that only multiplies amplitudes is read as a
+coefficient atom in the same way; a result that needs it real has the hypothesis starRingEnd ℂ
+(V.ρ.atom 2k) = V.ρ.atom 2k for each such parameter, under which the exponent of its conjugate
+atom is moved onto it (realT, certify_real_c).
 
 The header of the file lists each lower bound the hypotheses add to the assumptions of the
 program, for example "with n >= 1, d >= 2", the assumptions that are hypotheses, and those over

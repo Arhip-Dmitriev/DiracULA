@@ -167,12 +167,13 @@ A ket |j> over a range that depends on another sum needs a dimension |j>_d that 
 bound of the range is a symbol.
 
 A width n may be 0, a register of one level. A closed form that differs there holds the condition
-as a factor or a term: [1 = 2^n] is 1 at n = 0 and 0 at every other n.
+as a factor or a term: [n = 0] is 1 at n = 0 and 0 at every other n.
 
-    sum(x in 0..2^n){ (-1)^x |0> }   is [1 = 2^n] |0>
-    <0|^@n |1>^@n                    is [0 = 2^n - 1]
+    sum(x in 0..2^n){ (-1)^x |0> }   is [n = 0] |0>
+    <0|^@n |1>^@n                    is [n = 0]
 
-After assume n >= 1 both are 0 (section 14.1).
+After assume n >= 1 both are 0 (section 14.1). The condition d^n = 1 is shown as [n = 0] where d is
+a register dimension that counts as at least 2, or a number, and as [1 = d^n] otherwise.
 
 A dimension symbol d counts as at least 2 unless an assume statement gives it another lower bound:
 

@@ -746,6 +746,10 @@ class Vars:
     """Whether a condition compares a size with 1."""
     needs: dict[sympy.Symbol, int] = field(default_factory=dict)
     """The least value of each dimension symbol a condition needs, above its usual floor."""
+    wide_dims: bool = False
+    """Whether every dimension symbol is taken at least 2."""
+    count_exprs: list[sympy.Expr] = field(default_factory=list)
+    """The loop counts read."""
     limits: dict[sympy.Symbol, sympy.Expr] = field(default_factory=dict)
     """The greatest value of each nonnegative parameter an assumption bounds."""
     unfold: bool = False
@@ -799,6 +803,20 @@ class Vars:
             return self.ipoly(e)
         finally:
             self.widths = saved
+
+    def loop_count(self, e: sympy.Expr) -> Y.IPoly:
+        """``count`` of a loop, whose polynomial reads no atom."""
+        out = self.count(e)
+        if any(v >= AID for m, _ in out for v in m):
+            raise CertifyError("the loop count {}", e)
+        if e not in self.count_exprs:
+            self.count_exprs.append(e)
+        return out
+
+    def dim_low(self, s: sympy.Basic) -> int:
+        """The least value taken of the dimension symbol ``s``."""
+        base = any(b == s for b, _ in self.powers.values())
+        return max(self.needs.get(cast(sympy.Symbol, s), 1), 2 if base or self.wide_dims else 1)
 
     def power(self, base: sympy.Expr, n: sympy.Symbol) -> sympy.Symbol:
         """The dimension symbol standing for ``base^n``."""
@@ -1656,7 +1674,18 @@ class Vars:
 
     def nonneg(self, q: sympy.Expr) -> bool:
         """Whether ``q`` over dimension symbols is shown at least 0 by the coefficients of its
-        expansion about their least values."""
+        expansion about their least values, or about 2, which is then required of them."""
+        if self.nonneg_from(q, 1):
+            return True
+        if not self.nonneg_from(q, 2):
+            return False
+        for x in sympy.expand(q).free_symbols:
+            if x not in self.widths and self.dim_low(x) < 2:
+                self.needs[cast(sympy.Symbol, x)] = 2
+        return True
+
+    def nonneg_from(self, q: sympy.Expr, least: int) -> bool:
+        """``nonneg`` with every dimension symbol at least ``least``."""
         q = sympy.expand(q)
         sub: dict[sympy.Basic, sympy.Expr] = {}
         for p in q.atoms(sympy.Pow):
@@ -1671,7 +1700,7 @@ class Vars:
                 return False
             if x in self.params or x in self.limits:
                 return False
-            dims[x] = self.needs.get(x, 2) + sympy.Dummy(nonnegative=True)
+            dims[x] = max(self.dim_low(x), least) + sympy.Dummy(nonnegative=True)
         rest = sympy.expand(rest.xreplace(dims))
         if not rest.free_symbols:
             return bool(rest >= 0)
@@ -2325,6 +2354,8 @@ class Reader:
     ) -> None:
         self.parse = parse
         self.values = values
+        self.globals = values
+        """The program's variables, without the names bound around the tree."""
         self.funcs = funcs or {}
 
     def scalar(self, node: object, loc: Mapping[str, Slot]) -> sympy.Expr:
@@ -2465,7 +2496,7 @@ class Reader:
             for p in parts[1:]:
                 out = _tensor(out, p)
             return out
-        if content in _BUILTIN_KETS and dim is None:
+        if content in _BUILTIN_KETS and dim is None and not (content == "i" and "i" in loc):
             c = _BUILTIN_KETS[content]
             half = 1 / sympy.sqrt(2)
             return Ket(
@@ -2824,7 +2855,35 @@ class GateTree:
     source: str
 
 
+MEASURED = "a measured state"
+"""The source of the event a full measurement leaves."""
+
 _BUILTIN_KETS = {"+": sympy.Integer(1), "-": sympy.Integer(-1), "i": sympy.I, "-i": -sympy.I}
+
+
+_WORD = re.compile(r"[A-Za-z_]\w*")
+
+
+def identifiers(node: object) -> set[str]:
+    """Every name written in the expression tree ``node`` that no sum or matrix in it binds."""
+    from diracula import lang as L
+
+    if isinstance(node, GateTree):
+        inner = identifiers(node.body) - {q for q, _ in node.slots}
+        return inner | {x for _, d in node.slots if d for x in identifiers(d)}
+    if isinstance(node, L.SumNode):
+        ends = identifiers(node.lo) | identifiers(node.hi)
+        return ends | (identifiers(node.body) - {node.var})
+    if isinstance(node, L.MatrixFor):
+        ends = identifiers(node.lo) | identifiers(node.hi)
+        return ends | (identifiers(node.body) - {node.row, node.col})
+    if isinstance(node, str):
+        return set(_WORD.findall(node))
+    if isinstance(node, (list, tuple)):
+        return {x for item in node for x in identifiers(item)}
+    if isinstance(node, sympy.Basic) or not hasattr(node, "__dataclass_fields__"):
+        return set()
+    return {x for f in node.__dataclass_fields__ for x in identifiers(getattr(node, f))}
 
 
 def _clean(name: str) -> str:
@@ -2834,33 +2893,64 @@ def _clean(name: str) -> str:
 _F = TypeVar("_F", bound=Callable[..., str])
 
 
+class FloorsMoved(CertifyError):
+    """A check raised a floor an earlier check was closed under."""
+
+
 def _unfolding(method: _F) -> _F:
-    """``method``, run again with case-split functions read by their bodies when it refuses."""
+    """``method``, run again with every dimension at least 2, and with case-split functions read
+    by their bodies, when it refuses; and under the floors it ended with when a later check
+    raised one."""
 
     @functools.wraps(method)
     def run(self: Certifier, *args: Any, **kwargs: Any) -> str:
+        if self.running:
+            return method(self, *args, **kwargs)
         split = any(
             getattr(f, "_body", sympy.S.Zero).has(sympy.Piecewise, sympy.KroneckerDelta)
             for f in self.funcs.values()
         )
-        fresh = {
-            k: copy.copy(v) if isinstance(v, (list, dict, set)) else v
-            for k, v in self.__dict__.items()
-        }
-        fresh["vs"], fresh["text"] = copy.deepcopy(self.vs), Text()
-        try:
-            return method(self, *args, **kwargs)
-        except CertifyError:
-            if self.vs.unfold or not split:
-                raise
-            first = self.__dict__
-            self.__dict__ = fresh
-            self.vs.unfold = True
-            try:
-                return method(self, *args, **kwargs)
-            except CertifyError:
-                self.__dict__ = first
-            raise
+        start = dict(self.__dict__)
+
+        def restart() -> None:
+            """The state before the first run."""
+            self.__dict__ = {
+                k: copy.copy(v) if isinstance(v, (list, dict, set)) else v for k, v in start.items()
+            }
+            self.vs, self.text, self.running = copy.deepcopy(start["vs"]), Text(), True
+
+        first: tuple[CertifyError, dict[str, Any]] | None = None
+        loose = False
+        for unfold in (False, True) if split else (False,):
+            for wide in (False, True):
+                if wide and not loose:
+                    continue
+                held: tuple[dict[sympy.Symbol, int], bool] = ({}, False)
+                for _ in range(4):
+                    restart()
+                    self.vs.unfold, self.vs.wide_dims = unfold, wide
+                    self.vs.needs, self.vs.needs_width = dict(held[0]), held[1]
+                    try:
+                        out = method(self, *args, **kwargs)
+                        self.running = False
+                        return out
+                    except FloorsMoved as exc:
+                        held = (dict(self.vs.needs), self.vs.needs_width)
+                        error: CertifyError = exc
+                    except CertifyError as exc:
+                        error = exc
+                        break
+                loose = any(
+                    k == 1
+                    for s, k in zip(self.vs.dsyms, self.floors(), strict=True)
+                    if s not in self.vs.powers and s not in self.vs.size_dims.values()
+                )
+                if first is None:
+                    first = (error, self.__dict__)
+        assert first is not None
+        self.__dict__ = first[1]
+        self.running = False
+        raise first[0]
 
     return cast(_F, run)
 
@@ -2882,7 +2972,15 @@ class Certifier:
         self.script = _clean(script) if script[:1].isalpha() else f"s_{_clean(script)}"
         self.funcs = funcs or {}
         self.upto = 0
+        self.running = False
+        """Whether a certifying method is running."""
+        self.floor_seen: dict[sympy.Symbol, set[int]] = {}
+        """The floors of each dimension symbol the checks so far used."""
+        self.restrictions: list[str] = []
+        """The bounds on symbols the certificate needs beyond the program's assumptions."""
         self.assumptions: list[sympy.Basic] = []
+        self.real_facts: list[sympy.Basic] = []
+        """The assumptions on symbols that are not integers."""
         self.outcome_fn: Callable[[sympy.Expr], sympy.Expr] = lambda v: v
         self.norms: Mapping[int, Sequence[sympy.Expr]] = {}
         self.nrm_obls: list[tuple[Prog, list[Y.DMon], ATm, sympy.Expr]] = []
@@ -2894,6 +2992,8 @@ class Certifier:
         self.aliases: Mapping[str, object] = {}
         """Each gate named by an operator expression: that expression's tree."""
         """Each channel's defining syntax tree."""
+        self.here: Mapping[str, object] = {}
+        """The program's variables when the certificate is asked for."""
         self.hooks: dict[str, Callable[..., Any]] = {}
         """Engine values a translation needs: ``layout`` of an operator tree, ``power`` the state
         ``A^J |s>`` for a symbolic ``J``."""
@@ -2933,6 +3033,48 @@ class Certifier:
         self.done[key] = named
         self.decls.append((comment, named))
         return named
+
+    # what a tree reads
+
+    def binding(self, node: object) -> tuple[object, ...]:
+        """The values, gates and states the tree ``node`` reads now, through its gates."""
+        out: list[object] = []
+        todo, seen = sorted(identifiers(node)), set()
+        while todo:
+            q = todo.pop()
+            if q in seen:
+                continue
+            seen.add(q)
+            if q in self.reader.values:
+                v = self.reader.values[q]
+                out.append((q, v if isinstance(v, sympy.Basic) else id(v)))
+            if q in self.trees:
+                out.append((q, id(self.trees[q])))
+                todo += sorted(identifiers(self.trees[q]))
+            if q in self.aliases:
+                todo += sorted(identifiers(self.aliases[q]))
+            if self.is_state(q):
+                out.append((q, self.previous(q, self.upto)))
+        return tuple(out)
+
+    def engine(self, hook: str, node: object, *rest: object) -> Any:
+        """The engine's ``hook`` of the tree ``node``, which must read now what it read there."""
+        for q in identifiers(node):
+            now = self.reader.values.get(q)
+            if now is not self.here.get(q) and now != self.here.get(q):
+                raise CertifyError("an expression over {}, which was assigned again", q)
+            if self.is_state(q) and self.previous(q, self.upto) != self.last(q):
+                raise CertifyError("an expression over |{}>, which was updated again", q)
+        return self.hooks[hook](node, *rest)
+
+    def no_capture(self, name: str, node: object, own: Sequence[str] = ()) -> None:
+        """Raises when the definition ``node`` of ``name`` reads a name bound where it is used."""
+        now, base = self.reader.values, self.reader.globals
+        if now is base:
+            return
+        for q in identifiers(node) - set(own):
+            if now.get(q) is not base.get(q):
+                raise CertifyError("{} reads {}, a name bound where it is used", name, q)
 
     # the left side
 
@@ -3028,6 +3170,9 @@ class Certifier:
         return any(self.has_bra(c) for c in children)
 
     def is_state(self, name: str) -> bool:
+        reader = getattr(self, "reader", None)
+        if reader is not None and reader.values.get(name) is not reader.globals.get(name):
+            return False
         return any(e.name == name for e in self.log[: self.upto])
 
     def layout_of(self, value: object) -> Layout:
@@ -3111,7 +3256,7 @@ class Certifier:
             raise CertifyError("a loop whose range does not start at an integer")
         lo_e, hi_e = sympy.sympify(lo), sympy.sympify(hi)
         j = self.vs.var(cast(sympy.Basic, var_sym))
-        cnt = self.vs.count(sympy.expand(hi_e + 1 - lo_e))
+        cnt = self.vs.loop_count(sympy.expand(hi_e + 1 - lo_e))
         inv_terms = state_terms(self.vs, self.reduced_params(cast(State, inv), var_sym))
         return Prog(
             "loop", (self.levels(lay), j, int(lo_e), cnt, step, init, inv_terms, (), ())
@@ -3173,7 +3318,7 @@ class Certifier:
             known: Sequence[Any] = [None] * len(k.widths)
             if any(w is None for w in k.widths) and "value" in self.hooks:
                 try:
-                    v = self.hooks["value"](node)
+                    v = self.engine("value", node)
                     if isinstance(v, State) and len(v.widths) == len(known):
                         known = v.widths
                 except (P.PathSumError, L.LangError, ValueError, TypeError):
@@ -3231,7 +3376,7 @@ class Certifier:
             if self.kind(arg) == "op":
                 if "layout" not in self.hooks:
                     raise CertifyError("the trace of an operator of unknown registers")
-                pairs = self.hooks["layout"](arg)
+                pairs = self.engine("layout", arg)
                 lay = (tuple(w for w, _ in pairs), tuple(d for _, d in pairs))
                 q, out = self.op(arg, lay)
                 self.match(out, lay)
@@ -3242,6 +3387,10 @@ class Certifier:
             p, lay = self.expr(arg)
             return Prog("inn", (self.levels(lay), p, p))
 
+        if isinstance(node, L.Bin) and node.op == "^" and node.right == L.Num(sympy.Integer(2)):
+            size = self.inner_size(node.left)
+            if size is not None:
+                return Prog("mul", (self.scalar_prog(size), self.scalar_conj(size)))
         if not self.named(node) and not self.has_bra(node):
             return self.scalar_leaf(node)
         if isinstance(node, L.Juxt) and self.kind(node.left) == "bra" and self.bra_only(node.left):
@@ -3265,6 +3414,47 @@ class Certifier:
             )
         raise CertifyError("the scalar expression {}", type(node).__name__)
 
+    def inner_size(self, node: object) -> object | None:
+        """The tree ``E`` of ``node`` = ``abs(E)`` where ``E`` holds an inner product."""
+        from diracula import lang as L
+
+        single = isinstance(node, L.Call) and node.name == "abs" and len(node.args) == 1
+        inner = cast(Any, node).args[0] if single else None
+        return inner if single and self.has_bra(inner) else None
+
+    def scalar_conj(self, node: object) -> Prog:
+        """The complex conjugate of a scalar-valued tree."""
+        from diracula import lang as L
+
+        if not self.named(node) and not self.has_bra(node):
+            return self.scalar_leaf(L.Call("conj", (node,)))
+        if isinstance(node, L.Juxt) and self.kind(node.left) == "bra" and self.bra_only(node.left):
+            q = self.scalar_prog(node)
+            levels, pa, pb = q.args
+            return Prog("inn", (levels, pb, pa))
+        if isinstance(node, L.Juxt) or (isinstance(node, L.Bin) and node.op == "*"):
+            return Prog("mul", (self.scalar_conj(node.left), self.scalar_conj(node.right)))
+        if isinstance(node, L.Bin) and node.op in ("+", "-"):
+            q = self.scalar_conj(node.right)
+            if node.op == "-":
+                q = Prog("mul", (MINUS, q))
+            return Prog("add", (self.scalar_conj(node.left), q))
+        if isinstance(node, L.Neg):
+            return Prog("mul", (MINUS, self.scalar_conj(node.arg)))
+        raise CertifyError("the conjugate of {}", type(node).__name__)
+
+    def squared(self, left: object, right: object) -> tuple[object, object] | None:
+        """The squares of the sides of ``abs(E) == c`` for a number ``c >= 0``."""
+        from diracula import lang as L
+
+        two = L.Num(sympy.Integer(2))
+        for a, b in ((left, right), (right, left)):
+            if self.inner_size(a) is None or self.has_bra(b) or self.named(b):
+                continue
+            if self.reader.scalar(b, {}).is_nonnegative:
+                return L.Bin("^", left, two), L.Bin("^", right, two)
+        return None
+
     def expr(self, node: object, want: Layout | None = None) -> tuple[Prog, Layout]:
         """A state-valued tree."""
         from diracula import lang as L
@@ -3281,7 +3471,7 @@ class Certifier:
                 p, lay = self.expr(node.right)
                 cnt = self.symbolic_count(node.left)
                 if cnt is not None:
-                    init_value = self.hooks["value"](node.right) if "value" in self.hooks else None
+                    init_value = self.engine("value", node.right) if "value" in self.hooks else None
                     base = cast(Any, node.left).left
                     return self.power_loop(base, cnt, p, lay, init_value), lay
                 q, out = self.op(node.left, lay)
@@ -3342,6 +3532,7 @@ class Certifier:
         if isinstance(node, L.Name) and node.id == "I":
             return self.ident(lay), lay
         if isinstance(node, L.Name) and node.id in self.aliases:
+            self.no_capture(node.id, self.aliases[node.id])
             return self.op(self.aliases[node.id], lay)
         if isinstance(node, (L.MatrixNode, L.MatrixFor)):
             self.anon = getattr(self, "anon", 0) + 1
@@ -3459,7 +3650,8 @@ class Certifier:
         self, g: Any, tree: GateTree, q: str, lay: Layout, w: Any, d: Any, count: Any, bind: Any
     ) -> tuple[Prog, Layout]:
         """The digit-wise kernel of ``g^@count`` on the register ``lay``."""
-        key = ("pow", g.id, lay)
+        self.no_capture(g.id, tree, list(bind))
+        key = ("pow", g.id, lay, self.binding(tree))
         if key in self.done:
             return self.done[key], lay
         x = sympy.Dummy(q, integer=True)
@@ -3629,12 +3821,14 @@ class Certifier:
             raise CertifyError(
                 "{} acts on {} register(s), got {}", name, len(tree.slots), len(lay[0])
             )
-        key: Any = ("gate", name, lay)
+        if not name.startswith("_"):
+            self.no_capture(name, tree)
+        key: Any = ("gate", name, lay, self.binding(tree))
         if name.startswith("_"):
             bound = tuple(
                 sorted((k, v) for k, v in self.reader.values.items() if isinstance(v, sympy.Dummy))
             )
-            key = ("gate", name, lay, bound)
+            key = (*key, bound)
         loc = {}
         for i, ((q, want), w, d) in enumerate(zip(tree.slots, *lay, strict=True)):
             if want is not None and sympy.expand(self.reader.scalar(self.parse(want), {}) - d) != 0:
@@ -3718,7 +3912,7 @@ class Certifier:
         if sympy.expand(total - len(rows)) != 0:
             raise CertifyError("the matrix gate {} on a register of {} levels", name, total)
         out, xs, _ = self.matrix_registers(name, tree, lay)
-        key = ("gate", name, lay)
+        key = ("gate", name, lay, tuple(map(tuple, rows)))
         if key in self.done:
             return self.done[key], out
 
@@ -3756,7 +3950,7 @@ class Certifier:
         if lo != 0 or sympy.expand(sympy.powsimp(total) - hi) != 0:
             raise CertifyError("the matrix {} on a register of {} levels", name, total)
         out, _, col = self.matrix_registers(name, tree, lay)
-        key = ("gate", name, lay)
+        key = ("gate", name, lay, self.binding(node))
         if key in self.done:
             return self.done[key], out
         row: sympy.Expr = sympy.Integer(0)
@@ -3798,6 +3992,7 @@ class Certifier:
     def holds(self, p: Prog, q: Prog) -> bool:
         """Whether the mirror predicts that the normaliser proves ``p = q``."""
         rhs = prog_sym(q, self.floors(), self.vs.pw)
+        self.note_floors()
         return rhs is not None and cert_check(self.floors(), self.vs.pw, p, rhs)
 
     def holds_rg(self, p: Prog, q: Prog, rg: Sequence[tuple[int, Y.DMon]]) -> bool:
@@ -4017,7 +4212,7 @@ class Certifier:
         if "value" not in self.hooks:
             return None
         try:
-            g = self.hooks["value"](node)
+            g = self.engine("value", node)
         except (L.LangError, CertifyError, ValueError, TypeError, AttributeError):
             return None
         matrix = getattr(g, "matrix", None) if isinstance(g, P.Gate) else None
@@ -4185,7 +4380,7 @@ class Certifier:
         n = sympy.sympify(lay[1][0] ** lay[0][0])
         if not (n.is_Integer and int(n) <= 4):
             return None
-        op = self.hooks["value"](a_node)
+        op = self.engine("value", a_node)
         vals = []
         for v in range(int(n)):
             img = P.apply(op, P.basis(sympy.Integer(v), lay[0][0], lay[1][0]))
@@ -4535,6 +4730,7 @@ class Certifier:
             v, lay = self.dmap(node.right, v, lay)
             return self.dmap(node.left, v, lay)
         if isinstance(node, L.Name) and node.id in self.channels:
+            self.no_capture(node.id, self.channels[node.id])
             self.trace_preserving(node.id, self.channels[node.id], lay)
             return self.kraus(self.channels[node.id], v, lay), lay
         if isinstance(node, L.Call) and node.name in ("depolarize", "dephase", "amp_damp"):
@@ -4557,6 +4753,9 @@ class Certifier:
             )
         if len(lay[0]) != 1:
             raise CertifyError("{} on several registers", node.name)
+        for x in (par * lay[1][0] ** lay[0][0]).free_symbols:
+            if x.name in ("a", "b", "j", "k", "x") or self.reader.values.get(x.name) != x:
+                raise CertifyError("{} over the symbol {}", node.name, x)
         d = f"({sympy.sstr(lay[1][0] ** lay[0][0])})"
         q = f"({sympy.sstr(par)})"
         if node.name == "depolarize":
@@ -4723,7 +4922,7 @@ class Certifier:
 
         if "value" not in self.hooks:
             return None
-        g = self.hooks["value"](node)
+        g = self.engine("value", node)
         if getattr(g, "matrix", None) is None:
             return None
         m = sympy.Matrix(g.matrix())
@@ -4765,7 +4964,7 @@ class Certifier:
             raise CertifyError("a symbolic power without the engine's iterate")
         j_sym = sympy.Symbol(f"J{len(self.vs.loops)}", integer=True, nonnegative=True)
         try:
-            inv = self.hooks["power"](op_node, j_sym, init_value)
+            inv = self.engine("power", op_node, j_sym, init_value)
         except Exception as exc:
             raise CertifyError("the power has no closed-form iterate: {}", exc) from exc
         self.vs.loops.append(j_sym)
@@ -4781,7 +4980,7 @@ class Certifier:
                 self.levels(lay),
                 j,
                 0,
-                self.vs.count(cnt),
+                self.vs.loop_count(cnt),
                 step,
                 init,
                 inv_terms,
@@ -4807,6 +5006,7 @@ class Certifier:
         k0, k1 = rel_cofactors(fl, pw, e0), rel_cofactors(fl, pw, e1)
         if k0 is None or k1 is None:
             raise CertifyError("the invariant's angle relations have no cofactors")
+        self.note_floors()
         return k0, k1
 
     def anchor(self, base: Any, k: Any) -> None:
@@ -4824,6 +5024,9 @@ class Certifier:
 
     def setup(self, upto: int) -> None:
         self.upto = upto
+        facts = [*self.assumptions, *self.real_facts]
+        self.assumptions = [a for a in facts if all(x.is_integer for x in a.free_symbols)]
+        self.real_facts = [a for a in facts if a not in self.assumptions]
         self.vs.unit_params = self.unit_ranged()
         self.vs.limits = self.bounded()
         for x in {y for a in self.assumptions for y in a.free_symbols}:
@@ -4895,10 +5098,15 @@ class Certifier:
                     else 0
                 )
                 if s in self.vs.powers
-                else (1 if s in self.vs.size_dims.values() else 2),
+                else (1 if s in self.vs.size_dims.values() else self.vs.dim_low(s)),
             )
             for s in self.vs.dsyms
         ]
+
+    def note_floors(self) -> None:
+        """Records the floors a finished check used."""
+        for s, k in zip(self.vs.dsyms, self.floors(), strict=True):
+            self.floor_seen.setdefault(s, set()).add(k)
 
     def width_floor(self, n: sympy.Symbol) -> int:
         """The least width ``n`` at which every power ``b^n`` reaches the floor conditions need."""
@@ -4914,7 +5122,7 @@ class Certifier:
         """The real parameters assumed at least 0 and at most 1."""
         lo: set[sympy.Symbol] = set()
         hi: set[sympy.Symbol] = set()
-        for fact in getattr(self, "assumptions", []):
+        for fact in (*self.assumptions, *self.real_facts):
             for rel in (fact, getattr(fact, "reversed", fact)):
                 x = getattr(rel, "lhs", None)
                 if not (isinstance(x, sympy.Symbol) and x.is_real and not x.is_integer):
@@ -4928,7 +5136,7 @@ class Certifier:
     def width_low(self, n: sympy.Symbol) -> int | None:
         """The greatest lower bound ``L`` of the width ``n`` an assumption states, or None."""
         best = None
-        for fact in getattr(self, "assumptions", []):
+        for fact in self.assumptions:
             for rel in (fact, getattr(fact, "reversed", fact)):
                 if isinstance(rel, (sympy.GreaterThan, sympy.StrictGreaterThan)) and rel.lhs == n:
                     b = rel.rhs
@@ -5103,7 +5311,20 @@ class Certifier:
         reduce: bool = False,
         rg: Sequence[tuple[int, Y.DMon]] = (),
     ) -> list[str]:
-        """The translation and normal-form declarations of a closing check; with ``reduce``, of
+        """The translation and normal-form declarations of a closing check, under the least
+        floors that close it."""
+        out = self.close(p, rhs, reduce, rg)
+        self.note_floors()
+        return out
+
+    def close(
+        self,
+        p: Prog,
+        rhs: Sequence[ATm],
+        reduce: bool = False,
+        rg: Sequence[tuple[int, Y.DMon]] = (),
+    ) -> list[str]:
+        """``check`` under the floors held; with ``reduce``, of
         a long program with reduced parts, and by every closing rule, the variables of ``rg`` in
         their ranges when needed."""
         self.reduced = None
@@ -5707,6 +5928,10 @@ class Certifier:
             qr, lb = self.expr(right, la)
             self.match(la, lb)
         else:
+            both = self.squared(left, right)
+            if both is not None:
+                left, right = both
+                source += ", both sides squared"
             ql, qr = self.scalar_prog(left), self.scalar_prog(right)
         pl = self.declare(("lhs", label), "lhs", f"assert {source}", ql)
         pr = self.declare(("rhs", label), "rhs", f"assert {source}", qr)
@@ -5772,7 +5997,7 @@ class Certifier:
         of the kernels, at every input in range where the plain check does not close."""
         if "layout" not in self.hooks:
             raise CertifyError("an operator of unknown registers")
-        pairs = self.hooks["layout"](left)
+        pairs = self.engine("layout", left)
         lay = (tuple(w for w, _ in pairs), tuple(d for _, d in pairs))
         ql, out = self.op(left, lay)
         self.match(out, lay)
@@ -5821,7 +6046,8 @@ class Certifier:
         with ``mapped``, every outcome maps to its printed value."""
         index = None
         for k in range(upto - 1, -1, -1):
-            if self.log[k].name == label and self.log[k].kind != "opaque":
+            ev = self.log[k]
+            if ev.name == label and not (ev.kind == "opaque" and ev.source == MEASURED):
                 index = k
                 break
         if index is None:
@@ -5924,7 +6150,8 @@ class Certifier:
         leaves: vectorised, ``[o = o'] psi(o) conj(psi(o'))``."""
         index = None
         for k in range(upto - 1, -1, -1):
-            if self.log[k].name == name and self.log[k].kind != "opaque":
+            ev = self.log[k]
+            if ev.name == name and not (ev.kind == "opaque" and ev.source == MEASURED):
                 index = k
                 break
         if index is None:
@@ -6382,6 +6609,180 @@ class Certifier:
         under = " ".join(f"h_a{i}" for i in range(len(props)))
         return (f"∀ ν : ℕ → ℤ, {hyp} → {body}", f"fun ν {under} => congrFun ({proof}) ν")
 
+    def bounds_needed(self, used: Sequence[sympy.Expr]) -> list[str]:
+        """The bounds on symbols the hypotheses add to the program's assumptions; ``used`` the
+        loop counts."""
+        vs, fl = self.vs, self.floors()
+        out = []
+        for s, k in zip(vs.dsyms, fl, strict=True):
+            if s in vs.powers or s in vs.size_dims.values() or k < 2:
+                continue
+            if (self.width_low(s) or 0) < k:
+                out.append(f"{s} >= {k}")
+        for n in vs.widths:
+            k = self.width_floor(n) if vs.needs_width else 1 if n in vs.size_dims else 0
+            if k and (self.width_low(n) or 0) < k:
+                out.append(f"{n} >= {k}")
+        for e in used:
+            if not e.is_nonnegative and not (
+                isinstance(e, sympy.Symbol) and (self.width_low(e) or -1) >= 0
+            ):
+                out.append(f"{e} >= 0")
+        return out
+
+    def witness(
+        self,
+        thm: str,
+        hyps: Sequence[tuple[str, str]],
+        statements: Sequence[str],
+        rows: Sequence[tuple[int, str, str]],
+    ) -> list[str]:
+        """The theorem that some values meet every hypothesis of ``statements`` together."""
+        vs = self.vs
+        text = " ".join(statements)
+        counted = list(dict.fromkeys(re.findall(r"∀ c ∈ [^,]*\.counts, 0 ≤ ipDen ν c", text)))
+        ranges = list(dict.fromkeys(re.findall(r"RgOK V \w+ ν", text)))
+        links = [
+            (int(v), n)
+            for v, n in dict.fromkeys(re.findall(r"ν (\d+) = \(([^\W\d]\w*) : ℤ\) →", text))
+        ]
+        counts_used = [c for _, p in self.decls for c in counts(p)] if counted else []
+        dims, widths, nus = self.witness_values(links, counts_used)
+        props = [self.lean_prop(a) for a in self.assumptions]
+        order = str(self.loc_order)
+        nat = [(a, t) for a, t in hyps if t == "ℕ"]
+        rest = [(a, t) for a, t in hyps if t != "ℕ"]
+        num = "by norm_num [WV, WN, DiracULA.LWit.wit_dv, DiracULA.LWit.wnu]"
+        goals = [("DiracULA.LWit.wit_ok _ _ LOCP _ (by norm_num) (by decide) (by decide +kernel)")]
+        goals += [str(widths[a]) for a, _ in nat]
+        shown = ["V.ρ.OK"]
+        for a, t in rest:
+            shown.append(f"({t})")
+            atom = re.search(r"V\.ρ\.atom (\d+)", t)
+            at = f"{lean_nats(dims)} {order} WB {int(atom[1]) // 2 if atom else 0}"
+            if a.startswith("h_re_"):
+                goals.append(f"DiracULA.LWit.wit_real {at} (by decide +kernel)")
+            elif a.startswith("h_un_"):
+                goals.append(f"DiracULA.LWit.wit_unit {at} (by decide +kernel)")
+            elif a.startswith("h_val_"):
+                goals.append(f"DiracULA.LWit.wit_val {at} _ (by decide +kernel)")
+            else:
+                goals.append(num)
+        for t in [*props, *(f"ν {v} = ({n} : ℤ)" for v, n in links)]:
+            shown.append(f"({t})")
+            goals.append(num)
+        for t in counted:
+            shown.append(f"({t})")
+            goals.append("by decide +kernel")
+        for t in ranges:
+            shown.append(f"({t})")
+            goals.append("DiracULA.LWit.rg_ok _ _ _ _ _ (by decide +kernel)")
+        exists = "".join(f"∃ {a} : ℕ, " for a, _ in nat)
+        head, tail = shown[0], shown[1:]
+        stmt = f"∃ (V : LV) (ν : ℕ → ℤ), {head}"
+        if nat or tail:
+            stmt += f" ∧ {exists}{' ∧ '.join(tail) or 'True'}"
+        if nat and not tail:
+            goals.append("trivial")
+        used = [e for e in vs.count_exprs if counts_used]
+        self.restrictions = self.bounds_needed(used)
+        val = ", ".join(f"({k}, {a}, {b})" for k, a, b in rows)
+        nu_text = ", ".join(f"({k}, {v})" for k, v in sorted(nus.items()))
+        name = f"{thm}_hyps"
+        return [
+            f"def WB : List (ℕ × DiracULA.LLoc.Cyc × DiracULA.LLoc.Cyc) := [{val}]\n",
+            (
+                "/-- Values that meet the hypotheses. -/\nnoncomputable def WV : LV := "
+                f"DiracULA.LWit.wit {lean_nats(dims)} {order} WB\n"
+            ),
+            f"def WN : ℕ → ℤ := DiracULA.LWit.wnu [{nu_text}]\n",
+            "/-- The hypotheses of every theorem below hold together at some values. -/",
+            f"theorem {name} :",
+            f"    {stmt} :=",
+            f"  ⟨WV, WN, {', '.join(goals)}⟩".replace("LOCP", lean_nats(Z.primes(self.loc_order))),
+            "",
+            f"#print axioms {name}",
+            "",
+        ]
+
+    def witness_values(
+        self, links: Sequence[tuple[int, str]], counted: Sequence[Y.IPoly]
+    ) -> tuple[list[int], dict[str, int], dict[int, int]]:
+        """Dimensions, widths and index variables that meet the floors, the assumptions, the
+        links ``ν v = n`` and ``0 <= c`` for the loop counts ``counted``."""
+        vs, fl = self.vs, self.floors()
+        width = {n.name: n for n in vs.widths}
+        linked = {v: width[n] for v, n in links}
+        low: dict[Any, int] = {}
+        for s, k in zip(vs.dsyms, fl, strict=True):
+            if s not in vs.powers and s not in vs.size_dims.values():
+                low[s] = max(k, 1)
+        for n in vs.widths:
+            low[n] = self.width_floor(n) if vs.needs_width else 1 if n in vs.size_dims else 0
+        key: dict[sympy.Symbol, Any] = {}
+        tests: list[tuple[set[Any], Callable[[Mapping[Any, int]], bool]]] = []
+        marks = {0, 1, 2, 3}
+        for a in self.assumptions:
+            for x in cast(set[sympy.Symbol], a.free_symbols):
+                if x not in low:
+                    v = vs.var(x)
+                    key[x] = linked.get(v, v)
+                    low.setdefault(key[x], 0 if x.is_nonnegative else -3)
+            for c in a.atoms(sympy.Integer):
+                marks |= {int(c) - 1, int(c), int(c) + 1}
+
+            def holds(got: Mapping[Any, int], a: sympy.Basic = a) -> bool:
+                sub = {x: sympy.Integer(got[key.get(x, x)]) for x in a.free_symbols}
+                return bool(a.xreplace(sub) == sympy.true)
+
+            tests.append(({key.get(x, x) for x in a.free_symbols}, holds))
+        for p in counted:
+            for v in {v for m, _ in p for v in m}:
+                low.setdefault(linked.get(v, v), 0)
+
+            def nonneg(got: Mapping[Any, int], p: Y.IPoly = p) -> bool:
+                return sum(c * math.prod(got[linked.get(v, v)] for v in m) for m, c in p) >= 0
+
+            tests.append(({linked.get(v, v) for m, _ in p for v in m}, nonneg))
+        order = sorted(low, key=lambda x: -sum(x in q for q, _ in tests))
+        got: dict[Any, int] = {}
+        left = [20000]
+
+        def search(i: int) -> bool:
+            if i == len(order):
+                return True
+            x = order[i]
+            free = [low[x] + j for j in range(4)] + [m for m in sorted(marks) if m > low[x] + 3]
+            due = [f for q, f in tests if x in q and q <= {*got, x}]
+            for v in sorted(free, key=lambda v: (v < 0, abs(v))):
+                left[0] -= 1
+                if left[0] < 0:
+                    return False
+                got[x] = v
+                try:
+                    if all(f(got) for f in due) and search(i + 1):
+                        return True
+                except (TypeError, ValueError, ZeroDivisionError):
+                    pass
+                del got[x]
+            return False
+
+        if not search(0) or any(got[n] > 2000 for n in vs.widths):
+            raise CertifyError("no values that meet the assumptions together were found")
+        sizes: dict[sympy.Basic, int] = {}
+        for s in vs.dsyms:
+            if s in vs.powers:
+                base, e = vs.powers[s]
+                at = {n: sympy.Integer(got[n]) for n in e.free_symbols}
+                b = int(base) if base.is_Integer else got[base]
+                sizes[s] = b ** int(sympy.sympify(e).xreplace(at))
+            elif s in vs.size_dims.values():
+                sizes[s] = next(got[n] for n, z in vs.size_dims.items() if z == s)
+            else:
+                sizes[s] = got[s]
+        nus = {v: got[linked.get(v, v)] for v in [*linked, *(x for x in got if type(x) is int)]}
+        return [sizes[s] for s in vs.dsyms], {n.name: got[n] for n in vs.widths}, nus
+
     def source(
         self,
         what: str,
@@ -6462,6 +6863,8 @@ class Certifier:
             for w, t, st, pr in more
         ]
         fl = self.floors()
+        if any(self.floor_seen.get(s, {k}) != {k} for s, k in zip(vs.dsyms, fl, strict=True)):
+            raise FloorsMoved("the bounds of the sizes")
         for i, s in enumerate(vs.dsyms):
             self.text.dms[(1, tuple([0] * i + [1]))] = f"dim_{_clean(s.name)}"
         dims = []
@@ -6543,7 +6946,7 @@ class Certifier:
             for k, c in enumerate(vs.catoms):
                 if c in vs.bases:
                     val, inv = (cyc_text(a) for a in self.lifted(c, self.loc_order))
-                    rows.append(f"({k}, {val}, {inv})")
+                    rows.append((k, val, inv))
                     hyps.append(
                         (f"h_val_{k}", f"V.ρ.atom {2 * k} = DiracULA.LLoc.cyD {locm} {val}")
                     )
@@ -6552,7 +6955,7 @@ class Certifier:
                     "/-- `(k, a, a')` for each coefficient atom `2 k` that is a number: its value "
                     f"`Σ q ω_{locm}^j` over `(j, q)` in `a`, its inverse `a'`. -/\n"
                     "def BS : List (ℕ × DiracULA.LLoc.Cyc × DiracULA.LLoc.Cyc) := "
-                    f"[{', '.join(rows)}]\n"
+                    f"[{', '.join(f'({k}, {a}, {b})' for k, a, b in rows)}]\n"
                 )
             ]
             n_bs = len(rows)
@@ -6736,6 +7139,8 @@ class Certifier:
                     + "\n".join(wd_cases)
                     + "\n"
                 )
+        statements = [st for _, t, st, _ in [*parts, (what, thm, stmt, proof), *more] if t]
+        wit_lines = self.witness(thm, hyps, statements, rows if self.loc_any else [])
         decls = [f"-- {c}\ndef {p.name} : Prog :=\n  {self.text.prog(p)}\n" for c, p in self.decls]
         sep = " " if hyp_text else ""
         flok = f"(flOK V{sep}{args_text})"
@@ -6744,7 +7149,19 @@ class Certifier:
             "/-",
             f"  DiracULA certificate: {what} of {self.script}.ula",
             "  The program's meaning (Prog.sem) equals the stated value for every value of the",
-            "  dimension and width symbols, parameters, functions and output registers.",
+            "  dimension and width symbols, parameters, functions and output registers"
+            + (f", with {', '.join(self.restrictions)}." if self.restrictions else "."),
+            *(
+                [f"  Under the assumptions: {', '.join(map(sympy.sstr, self.assumptions))}."]
+                if self.assumptions
+                else []
+            ),
+            *(
+                [f"  Not among the hypotheses: {', '.join(map(sympy.sstr, self.real_facts))}."]
+                if self.real_facts
+                else []
+            ),
+            f"  {thm}_hyps gives values that meet every hypothesis.",
             "  Variables: output register i is ν i, gate input register i is ν (IN + i)"
             + (f"; {params}" if params else "")
             + (f"; {funcs}" if funcs else "")
@@ -6781,6 +7198,7 @@ class Certifier:
             *(["import DiracULA.LRed"] if self.reductions else []),
             *(["import DiracULA.LRep"] if self.rep_any else []),
             *(["import DiracULA.LLocal"] if self.loc_any else []),
+            "import DiracULA.LWit",
             "",
             "open DiracULA.Sym DiracULA.LSym DiracULA.Lang",
             "",
@@ -6803,6 +7221,7 @@ class Certifier:
             *wd_lines,
             *bs_lines,
         ]
+        lines += wit_lines
         red_args = f"V hρ{sep}{args_text}"
         bsok = "(fun b hb => by cases hb)"
         if self.loc_any and n_bs:

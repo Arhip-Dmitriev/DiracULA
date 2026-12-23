@@ -46,7 +46,8 @@ ships a Lean 4 library against which its results can be certified.
                        (integer atoms), LPass (rewriting under facts), Lang (the meaning of
                        programs), LCond (the readings of conditions), Gauss, LGauss
                        (quadratic Gauss sums), LRep (repeated digits), LLoc, LLocal
-                       (products over digits), LRed (long programs in steps).
+                       (products over digits), LRed (long programs in steps), LWit
+                       (values that meet the hypotheses).
 
 
 3. VALUES ARE PATH SUMS
@@ -95,7 +96,8 @@ to a truth value counts as undecided and fails; it is never assumed.
 5.5 Results can be certified
 
 certify writes a Lean 4 file proving that the value the program computes, built from its
-syntax, equals the printed closed form for every value of its size symbols (LEAN.txt).
+syntax, equals the printed closed form for every value of its size symbols within the bounds
+the file states (LEAN.txt, section 3).
 
 
 6. CURRENT LIMITS

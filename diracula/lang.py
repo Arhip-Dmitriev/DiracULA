@@ -656,6 +656,17 @@ def _names_in(node: object) -> list[Name]:
     return out
 
 
+def _measures(node: object) -> list[MeasureNode]:
+    """The measurements in an expression tree."""
+    if isinstance(node, MeasureNode):
+        return [node]
+    if isinstance(node, (list, tuple)):
+        return [m for x in node for m in _measures(x)]
+    if isinstance(node, sympy.Basic) or not dataclasses.is_dataclass(node):
+        return []
+    return [m for f in dataclasses.fields(node) for m in _measures(getattr(node, f.name))]
+
+
 def _plug(node: object, name: str, value: object) -> object:
     """``node`` with the ket ``|name>`` replaced by the tree ``value``."""
     if isinstance(node, Braket):
@@ -782,6 +793,8 @@ _RESERVED = (
     | set(D.STYLES)
 )
 
+_VALUE = "a value the engine computed, which the certificate does not derive"
+
 PRELUDE = """
 gate H = |x> -> 1/sqrt(2) sum(y in 0..2){ (-1)^(x*y) |y> }
 gate X = |x> -> |1 - x>
@@ -800,6 +813,48 @@ _ELSE = re.compile(r"else\b")
 _TARGET = re.compile(r"var\s+([A-Za-z_]\w*)|[|<]\s*([A-Za-z_]\w*)\s*[|>]\w*\s*=")
 _DEFINERS = {"gate": "ops", "func": "funcs", "list": "lists", "channel": "channels"}
 """The table each defining statement writes to."""
+
+
+def _contradictory(facts: Sequence[sympy.Basic]) -> bool:
+    """Whether ``facts`` fail together: once the values they fix are put in, or two of their
+    inequalities ``e <= 0`` or ``e < 0``, the signs of the symbols included, add up to a false
+    one."""
+    todo = [a for f in facts for a in (f.args if isinstance(f, sympy.And) else (f,))]
+    fixed: dict[sympy.Symbol, sympy.Expr] = {}
+    while True:
+        todo = [sympy.sympify(f).subs(fixed) for f in todo]
+        if any(f == sympy.false for f in todo):
+            return True
+        new = {
+            a: b
+            for f in todo
+            if isinstance(f, sympy.Eq)
+            for a, b in (f.args, f.args[::-1])
+            if a.is_Symbol and b.is_number
+        }
+        if not new:
+            break
+        fixed |= new
+    signs = [
+        sympy.Ge(x, 0, evaluate=False) for f in todo for x in f.free_symbols if x.is_nonnegative
+    ]
+    signs += [sympy.Gt(x, 0, evaluate=False) for f in todo for x in f.free_symbols if x.is_positive]
+    least: list[tuple[sympy.Expr, bool]] = []
+    for f in [*todo, *signs]:
+        if not isinstance(f, (sympy.Lt, sympy.Le, sympy.Gt, sympy.Ge, sympy.Eq)):
+            continue
+        e = sympy.expand(f.lhs - f.rhs)
+        strict = isinstance(f, (sympy.Lt, sympy.Gt))
+        ways = [e, -e] if isinstance(f, sympy.Eq) else [e]
+        if isinstance(f, (sympy.Gt, sympy.Ge)):
+            ways = [-e]
+        for w in ways:
+            least.append((w + 1, False) if strict and w.is_integer else (w, strict))
+    for (a, s), (b, u) in itertools.combinations(least, 2):
+        total = sympy.expand(a + b)
+        if total.is_number and total.is_real and (total > 0 or (total == 0 and (s or u))):
+            return True
+    return False
 
 
 def _targets(source: str) -> Iterator[tuple[str, str]]:
@@ -1209,6 +1264,8 @@ class Interpreter:
         self.states: _Table = _Table()
         self.lists: _Table = _Table()
         self.list_nodes: dict[str, list[object]] = {}
+        self.list_marks: dict[str, list[object]] = {}
+        """What the items of each list read when it was made."""
         self.trees: dict[str, LL.GateTree] = {}
         """Each gate's pattern, body syntax tree and source, for certificates."""
         self.log: list[LL.Event] = []
@@ -1222,7 +1279,19 @@ class Interpreter:
         self.certify_all = False
         """Whether every shown value and every assertion is certified."""
         self.var_trees: dict[str, tuple[object, int, dict[str, object]]] = {}
+        self.turns: dict[str, int] = {}
         """Each variable's defining syntax tree, log position and variables, for certificates."""
+        self.reads: dict[str, set[str]] = {}
+        """The names every definition of a name so far reads."""
+        self.computed: dict[str, str] = {}
+        """Each name whose value or update a certificate cannot derive from the source: why."""
+        self.given: dict[str, object] = {}
+        """The last value a statement gave each variable."""
+        self.made: dict[str, object] = {}
+        """The operator each recorded gate definition gave."""
+        self.made["I"] = self.ops["I"]
+        self.fixed: dict[str, tuple[str, object, dict[str, object]]] = {}
+        """The last definition of each gate, function and channel, and the variables it read."""
         self.refused: dict[str, object] = {}
         """Each refusal printed under ``certify_all``: the value refused."""
         self.asserts = 0
@@ -1508,20 +1577,26 @@ class Interpreter:
         p = self._parser(tokenize(header))
         var = p.take()
         p.take("in")
-        lo = self._scalar(self._eval(p.add(), Ctx()), "a for bound")
+        lo_node = p.add()
+        lo = self._scalar(self._eval(lo_node, Ctx()), "a for bound")
         inclusive = p.range_op()
-        hi = self._scalar(self._eval(p.add(), Ctx()), "a for bound")
+        hi_node = p.add()
+        hi = self._scalar(self._eval(hi_node, Ctx()), "a for bound")
         if not p.done():
             raise LangSyntaxError("usage: for NAME in LO..HI { ... } or LO..=HI")
         if not inclusive:
             hi = hi - 1
         self._check_name(var.text, "var")
         if not (lo.is_Integer and hi.is_Integer):
+            self._decided((lo_node, hi_node), body, "for")
             self._fold_loop(var.text, lo, hi, body)
             return ""
+        self._note(var.text, ())
+        self._decided((lo_node, hi_node), f"var {var.text}\n{body}", "for")
         for k in range(int(lo), int(hi) + 1):
             self._forget(var.text)
-            self.values[var.text] = sympy.Integer(k)
+            self._changed(var.text, sympy.Integer(k))
+            self.values[var.text] = self.given[var.text] = sympy.Integer(k)
             try:
                 self._run(body)
             except BaseException:
@@ -1534,6 +1609,7 @@ class Interpreter:
         if rest:
             raise LangSyntaxError(f"unexpected {rest!r} after the while block")
         cond = self._condition(header, "while condition")
+        self._decided((cond,), body, "while")
         while self._truth(cond, "while condition"):
             self._run(body)
         return ""
@@ -1550,7 +1626,9 @@ class Interpreter:
     def _branch(self, text: str) -> str:
         """The block an if statement runs; empty when no condition holds."""
         header, body, rest = self._header(text, "if")
-        if self._truth(self._condition(header, "if condition"), "if condition"):
+        cond = self._condition(header, "if condition")
+        self._decided((cond,), text, "if")
+        if self._truth(cond, "if condition"):
             return body
         if not rest:
             return ""
@@ -1679,6 +1757,8 @@ class Interpreter:
         body = self._parser(updates[0][2:]).expr()
         for toks in updates[1:]:
             body = _plug(self._parser(toks[2:]).expr(), name, body)
+        self._note(name, body)
+        self._changed(var, j)
         values = self.values.live()
         values[var] = j
         self.log.append(
@@ -1690,6 +1770,8 @@ class Interpreter:
     def _record(
         self, kind: str, name: str, nodes: tuple[object, ...], value: object, why: str = ""
     ) -> None:
+        self._outside()
+        self._note(name, nodes)
         self.log.append(LL.Event(kind, name, nodes, why or self._text, value, self.values.live()))
 
     def _stmt_certify(self, toks: list[Tok], text: str, builtin: bool) -> str:
@@ -1721,6 +1803,7 @@ class Interpreter:
             self.trees, self.log, lambda t: self._parser(tokenize(t)).expr(), self.script, funcs
         )
         cert.assumptions = list(self.assumptions)
+        cert.here = self.values.live()
         cert.channels = dict(self.channel_nodes)
         cert.aliases = dict(self.alias_nodes)
         cert.hooks = {
@@ -1737,6 +1820,11 @@ class Interpreter:
         """Writes the Lean certificate of the state or variable ``name``; the report lines."""
         cert = self._certifier()
         try:
+            roots = set(self.reads.get(name, ()))
+            if name not in self.states and isinstance(self.values.get(name), P.Distribution):
+                node, _, values = self.var_trees[name]
+                roots = self._outcome_names(node, values)
+            self._derivable(roots, name)
             if name in self.states:
                 value = self.states[name]
                 if isinstance(value, P.Mixed) and self._dens_recorded(name):
@@ -1765,7 +1853,7 @@ class Interpreter:
                 raise LL.CertifyError(f"{name} is not a state or a scalar variable")
         except LL.CertifyError as exc:
             raise LangError(f"cannot certify {name}: {exc}") from exc
-        return self._write_cert(cert.script, name, source)
+        return self._write_cert(cert, name, source)
 
     def _certify_dist(self, cert: LL.Certifier, name: str) -> str:
         node, upto, values = self.var_trees[name]
@@ -1779,13 +1867,10 @@ class Interpreter:
             if at is None:
                 raise LL.CertifyError(f"{name} reads no recorded measurement")
             return cert.certify_pdist(name, label, at, values, self.values[name])
-        found = [m for m in self.measured if m[2] >= upto]
-        if not found:
-            raise LL.CertifyError(f"{name} reads no measurement")
-        label, raw, at = found[0]
+        label, raw, at = self._measurement(node, upto, values)
         value = self.values[name]
         mapped = None if value == raw else value
-        cert.outcome_fn = lambda v: self._outcome_image(node, v)
+        cert.outcome_fn = lambda v: self._outcome_image(node, v, values)
         return cert.certify_dist(name, label, at, values, raw, mapped)
 
     def _certify_dist_expr(
@@ -1793,20 +1878,47 @@ class Interpreter:
     ) -> str:
         """The certificate of a shown expression over measured variables: the pushforward of
         their measurement."""
-        names = [n.id for n in _names_in(node) if isinstance(self.values.get(n.id), P.Distribution)]
-        if not names or names[0] not in self.var_trees:
-            raise LL.CertifyError(f"{source} reads no measured variable")
-        if _partial(self.var_trees[names[0]][0]):
-            raise LL.CertifyError(f"{source} reads a partial measurement")
-        _, upto, values = self.var_trees[names[0]]
-        found = [m for m in self.measured if m[2] >= upto]
-        if not found:
-            raise LL.CertifyError(f"{source} reads no measurement")
-        label, raw, at = found[0]
-        cert.outcome_fn = lambda v: self._outcome_image(node, v)
+        values = self.values.live()
+        label, raw, at = self._measurement(node, len(self.log), values)
+        cert.outcome_fn = lambda v: self._outcome_image(node, v, values)
         return cert.certify_dist(f"show {source}", label, at, values, raw, value)
 
-    def _outcome_image(self, node: object, v: sympy.Expr) -> sympy.Expr:
+    def _measurement(
+        self, node: object, upto: int, values: Mapping[str, object]
+    ) -> tuple[str, P.Distribution, int]:
+        """The one full measurement ``node`` reads, evaluated after ``upto`` updates with
+        ``values``."""
+        if _partial(node):
+            raise LL.CertifyError("a function of a partial measurement")
+        named = {n.id for n in _names_in(node) if isinstance(values.get(n.id), P.Distribution)}
+        direct = _measures(node)
+        if len(named) + len(direct) != 1:
+            raise LL.CertifyError("a value that does not read exactly one measurement")
+        if named:
+            (name,) = named
+            if name not in self.var_trees or self.values.get(name) is not values[name]:
+                raise LL.CertifyError(f"{name}, whose measurement is not recorded")
+            return self._measurement(*self.var_trees[name])
+        found = next((m for m in self.measured if m[2] >= upto), None)
+        if found is None or found[0] != cast(Any, direct[0]).target.content.strip():
+            raise LL.CertifyError("a measurement that is not recorded")
+        return found
+
+    def _outcome_names(self, node: object, values: Mapping[str, object]) -> set[str]:
+        """The names ``node`` reads, a measured variable replaced by those its tree reads."""
+        out: set[str] = set()
+        for q in LL.identifiers(node):
+            if isinstance(values.get(q), P.Distribution) and q in self.var_trees:
+                tree, _, inner = self.var_trees[q]
+                if self.values.get(q) is values[q]:
+                    out |= self._outcome_names(tree, inner)
+                    continue
+            out.add(q)
+        return out
+
+    def _outcome_image(
+        self, node: object, v: sympy.Expr, values: Mapping[str, object]
+    ) -> sympy.Expr:
         """The value ``node`` takes with its measurement replaced by ``v``."""
         if isinstance(node, MeasureNode):
             return v
@@ -1814,19 +1926,24 @@ class Interpreter:
             fn = _FUNCS.get(node.name) or self.funcs.get(node.name)
             if fn is None:
                 raise LL.CertifyError(f"the function {node.name}")
-            return fn(*(self._outcome_image(a, v) for a in node.args))
+            return fn(*(self._outcome_image(a, v, values) for a in node.args))
         if isinstance(node, Bin) and node.op in ("+", "-", "*", "/", "%"):
-            a, b = self._outcome_image(node.left, v), self._outcome_image(node.right, v)
+            a = self._outcome_image(node.left, v, values)
+            b = self._outcome_image(node.right, v, values)
             return {"+": a + b, "-": a - b, "*": a * b, "/": a / b, "%": sympy.Mod(a, b)}[node.op]
         if isinstance(node, Num):
             return node.value
-        if isinstance(node, Name) and isinstance(self.values.get(node.id), sympy.Basic):
-            return self.values[node.id]
-        if isinstance(node, Name) and isinstance(self.values.get(node.id), P.Distribution):
-            return self._outcome_image(self.var_trees[node.id][0], v)
+        if isinstance(node, Name):
+            known = values.get(node.id)
+            if isinstance(known, sympy.Basic):
+                return known
+            if isinstance(known, P.Distribution) and self.values.get(node.id) is known:
+                tree, _, inner = self.var_trees[node.id]
+                return self._outcome_image(tree, v, inner)
         raise LL.CertifyError("a function of outcomes this exporter does not read")
 
-    def _write_cert(self, script: str, name: str, source: str) -> str:
+    def _write_cert(self, cert: LL.Certifier, name: str, source: str) -> str:
+        script = cert.script
         key = f"{script}_{LL._clean(name)}"
         self.cert_names[key] = self.cert_names.get(key, 0) + 1
         if self.cert_names[key] > 1:
@@ -1840,7 +1957,8 @@ class Interpreter:
         path = os.path.join(out_dir, f"{script}_{LL._clean(name)}.lean")
         with open(path, "w", encoding="utf-8") as handle:
             handle.write(source)
-        lines = [f"lean: wrote {path} (0 axioms: none)"]
+        bounds = f"; for {', '.join(cert.restrictions)}" if cert.restrictions else ""
+        lines = [f"lean: wrote {path} (0 axioms: none{bounds})"]
         if self.lean_check:
             ok, output = LL.check_file(path)
             if not ok:
@@ -1855,7 +1973,11 @@ class Interpreter:
             if not value:
                 raise LangError(f"assumption is false: {source}")
             return
+        if _contradictory([*self.assumptions, value]):
+            raise LangError(f"assumption contradicts the ones before it: {source}")
         self.assumptions.append(value)
+        if not self._plain(self._condition(source, "assumption")):
+            self.computed.setdefault("assume", f"the assumption {source} reads a computed value")
 
     def _stmt_assert(self, toks: list[Tok], text: str, builtin: bool) -> str | None:
         source = text[len("assert") :].strip()
@@ -1871,12 +1993,14 @@ class Interpreter:
             label = f"assert_{self.asserts}"
             cert = self._certifier()
             try:
+                node = Bin("==", self._opened(node.left), self._opened(node.right))
+                self._derivable(LL.identifiers(node))
                 lean = cert.certify_assert(
                     label, node.left, node.right, len(self.log), self.values.live(), source
                 )
             except LL.CertifyError as exc:
                 raise LangError(f"assertion not certified: cannot certify {source}: {exc}") from exc
-            return self._write_cert(cert.script, label, lean)
+            return self._write_cert(cert, label, lean)
         return None
 
     def _check_name(self, name: str, kind: str) -> None:
@@ -1923,27 +2047,174 @@ class Interpreter:
                 self.last = Echo(D.Label("var", name), self._type(value), value)
             else:
                 self._forget(name)
-                self.values[name] = sympy.Symbol(name, **_TYPES[kind])
+                self._release(name)
+                symbol = sympy.Symbol(name, **_TYPES[kind])
+                self._note(name, ())
+                self._changed(name, symbol)
+                self.values[name] = self.given[name] = symbol
                 self.last = Echo(D.Label("var", name), kind)
             if p.done():
                 return
             p.take(",")
+
+    def _plain(self, node: object, bound: frozenset[str] = frozenset()) -> bool:
+        """Whether ``node`` is arithmetic over symbols and variables that are arithmetic."""
+        if isinstance(node, Num):
+            return True
+        if isinstance(node, Name):
+            return (
+                node.id in bound
+                or node.id in _CONSTANTS
+                or node.id in self.reads
+                and node.id not in self.computed
+                and isinstance(self.values.get(node.id), sympy.Basic)
+            )
+        if isinstance(node, (Neg, Not)):
+            return self._plain(node.arg, bound)
+        if isinstance(node, Bin) and node.op not in ("@", "^@"):
+            return self._plain(node.left, bound) and self._plain(node.right, bound)
+        if isinstance(node, Juxt):
+            return self._plain(node.left, bound) and self._plain(node.right, bound)
+        if isinstance(node, Call):
+            known = node.name in _FUNCS or node.name in self.reads
+            return (
+                known
+                and node.name not in self.computed
+                and all(self._plain(a, bound) for a in node.args)
+            )
+        return False
+
+    def _note(self, name: str, node: object, why: str = "") -> None:
+        """Records what the definition ``node`` of ``name`` reads, and ``why`` it is computed."""
+        self.reads.setdefault(name, set()).update(LL.identifiers(node))
+        if why and self.computed.get(name, _VALUE) == _VALUE:
+            self.computed[name] = why
+
+    def _made(self, name: str, kind: str, node: object) -> None:
+        """Records the definition of the gate ``name`` and the operator it gave."""
+        self._fix(name, kind, node)
+        self.made[name] = self.ops[name]
+        if kind == "gate":
+            self.alias_nodes.pop(name, None)
+
+    def _fix(self, name: str, kind: str, node: object) -> None:
+        """Records the definition ``node`` of the gate, function or channel ``name``; a second,
+        different one makes the name ambiguous. A ``gate`` reads its variables at each use."""
+        ids = LL.identifiers(node)
+        now = {q: v for q, v in self.values.live().items() if q in ids}
+        entry = kind, node, now if kind != "gate" else {}
+        again = name in self.fixed and self.fixed[name] != entry
+        self._note(name, node, f"{name} is defined twice" if again else "")
+        self.fixed[name] = entry
+
+    def _release(self, name: str) -> None:
+        """Drops the assumptions on the symbol ``name`` and marks the values got under them."""
+        kept = [a for a in self.assumptions if all(x.name != name for x in a.free_symbols)]
+        if len(kept) == len(self.assumptions):
+            return
+        self.assumptions = kept
+        bodies = {q: getattr(f, "_body", None) for q, f in self.funcs.live().items()}
+        for q, v in {**self.values.live(), **bodies}.items():
+            if not isinstance(v, sympy.Basic) or v.is_Symbol or q == name:
+                continue
+            if any(x.name == name for x in v.free_symbols):
+                self._note(q, (), f"{q} was computed under an assumption on {name} dropped since")
+
+    def _outside(self) -> None:
+        """Marks the variables whose value no statement of the program gave."""
+        for q, v in self.values.live().items():
+            if q not in self.given or self.given[q] != v:
+                self._note(q, (), f"{q}: a value assigned from Python")
+
+    def _changed(self, name: str, value: object) -> None:
+        """Marks the named operators and channels that read ``name`` before it became
+        ``value``, and numbers the assignment."""
+        self.turns[name] = max(self.turns.values(), default=0) + 1
+        for q, (kind, _, now) in self.fixed.items():
+            if kind == "named" and name in now and now[name] != value:
+                self.computed.setdefault(q, f"{q} reads {name}, which was assigned again")
+
+    def _decided(self, nodes: Sequence[object], block: str, word: str) -> None:
+        """Marks the names ``block`` updates when the ``word`` that runs it reads a computed
+        value."""
+        if all(self._plain(n) for n in nodes):
+            return
+        for _, name in _targets(block):
+            self._note(name, (), f"the {word} that updates {name} depends on a computed value")
+        if re.search(r"\bassume\b", block):
+            self.computed.setdefault("assume", f"an assumption inside the {word} depends on one")
+
+    def _derivable(self, roots: set[str], own: str = "") -> None:
+        """Raises for a certificate whose program, read from the names ``roots``, reaches a
+        computed value; ``own`` is the variable certified by its own tree."""
+        self._outside()
+        if "assume" in self.computed:
+            raise LL.CertifyError(self.computed["assume"])
+        if own in self.computed and (own not in self.values or self.computed[own] != _VALUE):
+            raise LL.CertifyError(self.computed[own])
+        todo, seen = list(roots), set()
+        while todo:
+            q = todo.pop()
+            if q in seen:
+                continue
+            seen.add(q)
+            why = self.computed.get(q)
+            if why is not None:
+                raise LL.CertifyError(f"{q}: {why}" if why == _VALUE else why)
+            if q in self.ops and self.made.get(q) is not self.ops[q]:
+                raise LL.CertifyError(f"{q}: a gate assigned from Python")
+            todo += self.reads.get(q, ())
+
+    def _opened(self, node: object) -> object:
+        """``node`` with each variable the engine computed replaced by its defining tree, where
+        every state and variable the tree reads is as it was then."""
+        if isinstance(node, (Neg, Bin, Call)):
+            parts: dict[str, Any] = {
+                f.name: self._opened(getattr(node, f.name)) for f in dataclasses.fields(node)
+            }
+            return dataclasses.replace(node, **parts)
+        if isinstance(node, tuple):
+            return tuple(self._opened(x) for x in node)
+        if not isinstance(node, Name) or self.computed.get(node.id) != _VALUE:
+            return node
+        if node.id not in self.var_trees or self.given.get(node.id) != self.values.get(node.id):
+            return node
+        tree, upto, then = self.var_trees[node.id]
+        ids: set[str] = set()
+        todo = list(LL.identifiers(tree))
+        while todo:
+            q = todo.pop()
+            if q not in ids:
+                ids.add(q)
+                todo += self.reads.get(q, ()) if q not in self.states else ()
+        now = self.values.live()
+        if node.id in ids or any(e.name in ids for e in self.log[upto:]):
+            return node
+        if any(then.get(q) != now.get(q) for q in ids):
+            return node
+        if any(self.turns.get(q, 0) > self.turns[node.id] for q in ids):
+            return node
+        return self._opened(tree)
 
     def _forget(self, name: str) -> None:
         self.sugar = [(n, v) for n, v in self.sugar if n != name]
 
     def _define(self, name: str, node: object) -> None:
         tree = (node, len(self.log), self.values.live())
+        self._outside()
+        plain = self._plain(node)
         raw = self._eval(node, Ctx())
+        self._note(name, node, "" if plain else _VALUE)
+        self._changed(name, raw)
         if isinstance(raw, P.Distribution):
             self._forget(name)
             self.var_trees[name] = tree
-            self.values[name] = raw
+            self.values[name] = self.given[name] = raw
             return
         value = self._scalar(raw, f"var {name}")
         self.var_trees[name] = tree
         self._forget(name)
-        self.values[name] = value
+        self.values[name] = self.given[name] = value
         if value.free_symbols and not value.is_Symbol:
             self.sugar.append((name, value))
 
@@ -1962,7 +2233,7 @@ class Interpreter:
             layout = state.layout() if isinstance(state, P.Mixed) else state
             self.states[label] = P.collapse(dist, layout)
             self.measured.append((label, P.joined(dist, layout), len(self.log)))
-            self._record("opaque", label, (), self.states[label], "a measured state")
+            self._record("opaque", label, (), self.states[label], LL.MEASURED)
         except P.PathSumError as exc:
             raise LangError(str(exc)) from exc
         return P.joined(dist, layout)
@@ -2022,13 +2293,18 @@ class Interpreter:
         dummies = [sympy.Dummy(q, integer=True, nonnegative=True) for q in params]
         ctx = Ctx({q: Local(d) for q, d in zip(params, dummies, strict=True)})
         self.funcs[name] = make_function(name, dummies, sympy.Integer(0))
+        node = p.expr()
         try:
-            body = self._scalar(self._eval(p.expr(), ctx), f"func {name}")
+            body = self._scalar(self._eval(node, ctx), f"func {name}")
         except Exception:
             del self.funcs[name]
             raise
         if not p.done():
             raise LangSyntaxError(f"unexpected {p.peek().text!r} in func {name}")  # type: ignore[union-attr]
+        plain = self._plain(node, frozenset(params))
+        self._fix(name, "func", LL.GateTree(tuple((q, None) for q in params), node, ""))
+        if not plain:
+            self.computed.setdefault(name, _VALUE)
         self.funcs[name] = make_function(name, dummies, body)
         self.last = Echo(D.Label("func", name), "func", self.funcs[name])
 
@@ -2042,6 +2318,7 @@ class Interpreter:
         source = text.split("=", 1)[1].strip()
         if isinstance(pattern, (MatrixNode, MatrixFor)) and p.done():
             self.ops[name] = self._matrix_gate(name, pattern, Ctx(), None, source)
+            self._made(name, "gate", LL.GateTree((), pattern, ""))
             self.trees[name] = LL.GateTree((), pattern, source)
             self.last = Echo(D.Label("op", name), "gate", self.ops[name])
             return
@@ -2052,6 +2329,8 @@ class Interpreter:
                     f"gate {name} = needs PATTERN -> EXPRESSION, a matrix or an operator"
                 )
             self.ops[name] = value
+            self._made(name, "named", pattern)
+            self.trees.pop(name, None)
             self.alias_nodes[name] = pattern
             self.last = Echo(D.Label("op", name), "gate", value)
             return
@@ -2064,6 +2343,7 @@ class Interpreter:
         if isinstance(body, (MatrixNode, MatrixFor)):
             self.ops[name] = self._matrix_gate(name, body, Ctx(), slots, source)
             self.slots[name] = slots
+            self._made(name, "gate", LL.GateTree(tuple(slots), body, ""))
             self.trees[name] = LL.GateTree(tuple(slots), body, source)
             self.last = Echo(D.Label("op", name), "gate", self.ops[name])
             return
@@ -2092,6 +2372,7 @@ class Interpreter:
         self.trees[name] = LL.GateTree(tuple(slots), body, source)
         self.ops[name] = P.Gate(name, len(names), fn, qubit=builtin, oracle=oracle, source=source)
         self.slots[name] = slots
+        self._made(name, "gate", LL.GateTree(tuple(slots), body, ""))
         self.last = Echo(D.Label("op", name), "gate", self.ops[name])
 
     def _matrix_gate(
@@ -2242,6 +2523,7 @@ class Interpreter:
             raise LangSyntaxError("unexpected text after the list")
         self.lists[name] = items
         self.list_nodes[name] = nodes
+        self.list_marks[name] = self._seen(nodes)
         self.last = Echo(D.Label("list", name), "list", items)
 
     def _arguments(self, toks: list[Tok], text: str, word: str) -> list[tuple[object, str]]:
@@ -2281,12 +2563,32 @@ class Interpreter:
             self._out.append((each, self.render(entries, each)))
         return reports
 
+    def _seen(self, nodes: list[object]) -> list[object]:
+        """The definitions the trees ``nodes`` read now."""
+        out: list[object] = []
+        todo, seen = sorted(LL.identifiers(nodes)), set[str]()
+        while todo:
+            q = todo.pop()
+            if q in seen:
+                continue
+            seen.add(q)
+            out.append((q, *(id(t.live().get(q)) for t in (self.states, self.ops, self.funcs))))
+            out.append(self.values.live().get(q))
+            if q not in self.states:
+                todo += sorted(self.reads.get(q, ()))
+        return out
+
     def _certify_shown(self, nodes: list[tuple[object, str]]) -> str:
         """A certificate per shown named state; a report line each."""
         lines = []
         expanded: list[tuple[object, str]] = []
         for node, source in nodes:
             if isinstance(node, Name) and node.id in self.list_nodes:
+                if self.list_marks[node.id] != self._seen(self.list_nodes[node.id]):
+                    lines.append(
+                        f"lean: cannot certify {node.id}: its items read names assigned since"
+                    )
+                    continue
                 for item in self.list_nodes[node.id]:
                     if isinstance(item, Braket) and item.bra:
                         item = Braket(item.content, False, item.dim)
@@ -2318,6 +2620,7 @@ class Interpreter:
         """The certificate of a shown state expression; its report line."""
         cert = self._certifier()
         try:
+            self._derivable(self._outcome_names(node, self.values.live()))
             try:
                 value = self._eval(node, Ctx())
             except LangError as exc:
@@ -2353,7 +2656,7 @@ class Interpreter:
                 src = cert.certify_expr(source, node, self.values.live(), value)
         except LL.CertifyError as exc:
             raise LangError(f"cannot certify {source}: {exc}") from exc
-        return self._write_cert(cert.script, f"show {source}", src)
+        return self._write_cert(cert, f"show {source}", src)
 
     def _stmt_print(self, toks: list[Tok], text: str, builtin: bool) -> str:
         parts: list[str] = []
@@ -3021,6 +3324,8 @@ class Interpreter:
             raise LangTypeError(f"channel {name} needs at least one Kraus operator")
         self.channels[name] = O.Channel(name, tuple(kraus))
         self.channel_nodes[name] = node
+        self._fix(name, "named", node)
+        self.made[name] = None
         self.last = Echo(D.Label("op", name), "channel", self.channels[name])
 
     def _kraus(self, node: object, ctx: Ctx) -> list[tuple[P.Operator, tuple[P.Bound, ...]]]:

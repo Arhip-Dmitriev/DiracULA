@@ -67,7 +67,8 @@ register is a bang box of multiplicity `n - 1` rather than `n` copies:
 - **Closed-form measurement.** `measure` returns the Born distribution over every outcome as one
   expression, together with the post-measurement state, mixed where it has to be.
 - **Certified results.** `certify` writes a Lean 4 file proving that the value the program
-  computes equals the printed closed form, for every value of its size symbols.
+  computes equals the printed closed form, for every value of its size symbols within the bounds
+  the file states.
 - **A whole language.** Variables, gates defined by their action on basis kets, sums, matrix
   comprehensions, measurement, control flow, assumptions and assertions, and f-strings; run as
   scripts or interactively, and embeddable in Python and Jupyter.
@@ -138,8 +139,9 @@ lean: wrote out/program_psi.lean (0 axioms: none)
 ```
 
 The file states the program's meaning, built from its syntax, and proves it equal to the printed
-closed form for every `n`, using a verified normaliser of symbolic sums. `#print axioms` lists
-only Lean's standard axioms. Assumptions made with `assume` become hypotheses of the theorem.
+closed form for every `n` within the bounds its header lists, using a verified normaliser of symbolic sums. `#print axioms` lists
+only Lean's standard axioms. Assumptions made with `assume` over integer symbols become hypotheses of the theorem, and a
+second theorem shows that the hypotheses can hold together.
 
 ## Documentation
 

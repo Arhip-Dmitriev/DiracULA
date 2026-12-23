@@ -5,7 +5,7 @@ Lean 4 Certificates of Language Results
 
 Applies to: DiracULA 0.1.x
 Lean library: diracula/lean (DiracULA: LSym, LDigit, LTable, LCanon, LPass, Lang, LCond,
-              LRed, LRep, LLoc, LLocal; Lean 4.35.0)
+              LRed, LRep, LLoc, LLocal, LWit; Lean 4.35.0)
 Requires: Mathlib
 Exporter: diracula.lean_lang (with its mirror diracula.lean_lsym)
 
@@ -15,7 +15,8 @@ Exporter: diracula.lean_lang (with its mirror diracula.lean_lsym)
 
 A result a program prints can be certified: the certify statement and the --certify option
 write a Lean 4 file stating and proving that the value the program computes, built from its
-syntax, equals the printed closed form for every value of its size symbols. A certificate
+syntax, equals the printed closed form for every value of its size symbols within the bounds the
+file states (section 3). A certificate
 that Lean accepts is correct relative to Lean, Mathlib, the definitions of the two Lean
 libraries, and the translation of the program's syntax, which is shown in the file.
 
@@ -37,7 +38,8 @@ with integer atoms; LPass rewrites atoms under facts about free variables (secti
 gives programs their meaning; LCond proves the readings of conditions (section 4.1); Gauss proves
 the quadratic Gauss sum and LGauss closes such sums in a normal form (section 6.4); LRep closes
 sums over repeated digits (section 6.5), LLoc and LLocal products over the digits (section 6.6),
-and LRed replaces the parts of a long program by their normal forms (section 6.7). In the shell,
+LRed replaces the parts of a long program by their normal forms (section 6.7), and LWit gives the
+valuations that meet the hypotheses of a certificate (section 3). In the shell,
 --certify DIR writes certificates and --check checks each with Lean (SHELL.txt, section 3.5).
 
 
@@ -55,24 +57,34 @@ P is the program as a Prog, R the printed value as an expression. V gives the va
 dimension symbols (V.ρ.dv), the coefficient atoms, the functions a program calls (V.fa)
 and the opaque functions of an index (V.fc); ν gives every index variable: output register
 i is ν i, input register i of a gate is ν (IN + i), each parameter of the program (a var
-symbol) is ν (2000 + k). The theorem holds for every V and every ν, so for every value of
-the symbols. Its hypotheses state the range facts used: 2 ≤ d for each dimension, n : ℕ
-with ρ.dv k = d ^ n for each register of d^n levels (d ^ (n + c) for the least offset c of
-the program, every other power of d written over it), 1 ≤ n where the result needs it, a
-greater lower bound L ≤ n or L ≤ d where a condition compares an index with a constant the
-register must hold (section 4.1), and one hypothesis per assume statement. A width n that is also
-a size, as in 1/sqrt(n) or a sum over 0..n, is a dimension of its own with the hypothesis
-V.ρ.dv k = n. A number raised to a digit sum or to n, such as (1 + e^(i pi/4))^popcount(x), is a
-coefficient atom with the hypothesis V.ρ.atom 2k = cyD M a, its value Σ q ω_M^j over the pairs
-(j, q) of a. The probability of an outcome that reads an index k may need its range, stated as
-RgOK V RG ν with RG the pairs (index, size). A printed value that compares a size with 1, such as
-[d^n = 1], is certified without the hypothesis 1 ≤ n unless an assume statement gives it.
-V.ρ.OK states that every dimension is positive, every coefficient atom is nonzero and the
-atoms come in conjugate pairs (atom 2j + 1 is the conjugate of atom 2j), so that a result
-with complex parameters holds for every nonzero value of them. An integer parameter that only
-multiplies amplitudes is read as a coefficient atom in the same way; a result that needs it real
-has the hypothesis starRingEnd ℂ (V.ρ.atom 2k) = V.ρ.atom 2k for each such parameter, under which
-the exponent of its conjugate atom is moved onto it (realT, certify_real_c).
+symbol) is ν (2000 + k). The theorem holds for every V and every ν that meet its
+hypotheses. These state the range facts used: 1 ≤ d for each dimension, 2 ≤ d where a power of
+d occurs or the result needs it, n : ℕ
+with ρ.dv k = d ^ n for each register of d^n levels (d ^ (n + c) for the least offset c of the
+program, every other power of d written over it), 1 ≤ n where the result needs it, a greater
+lower bound L ≤ n or L ≤ d where a condition compares an index with a constant the register must
+hold (section 4.1), and one hypothesis per assume statement over integer symbols. A width n that
+is also a size, as in 1/sqrt(n) or a sum over 0..n, is a dimension of its own with the
+hypothesis V.ρ.dv k = n. A number raised to a digit sum or to n, such as (1 + e^(i
+pi/4))^popcount(x), is a coefficient atom with the hypothesis V.ρ.atom 2k = cyD M a, its value Σ
+q ω_M^j over the pairs (j, q) of a. The probability of an outcome that reads an index k may need
+its range, stated as RgOK V RG ν with RG the pairs (index, size). A printed value that compares
+a size with 1, such as [d^n = 1], is certified without the hypothesis 1 ≤ n unless an assume
+statement gives it. V.ρ.OK states that every dimension is positive, every coefficient atom is
+nonzero and the atoms come in conjugate pairs (atom 2j + 1 is the conjugate of atom 2j), so that
+a result with complex parameters holds for every nonzero value of them. An integer parameter
+that only multiplies amplitudes is read as a coefficient atom in the same way; a result that
+needs it real has the hypothesis starRingEnd ℂ (V.ρ.atom 2k) = V.ρ.atom 2k for each such
+parameter, under which the exponent of its conjugate atom is moved onto it (realT,
+certify_real_c).
+
+The header of the file lists each lower bound the hypotheses add to the assumptions of the
+program, for example "with n >= 1, d >= 2", the assumptions that are hypotheses, and those over
+symbols that are not integers, which are not among them.
+
+A second theorem, SCRIPT_NAME_hyps, states that some V and ν meet every hypothesis of the file
+together, and proves it with the values WV and WN that the exporter finds by search. A result
+whose hypotheses no values found meet together is not certified.
 
 A result whose proof reads a loop count as a width holds at every ν with ν (2000 + k) = n for
 each such count: the parameter k the loop runs over equals the width n of the registers of
@@ -83,7 +95,9 @@ from the hypothesis L ≤ n.
 
 A result of a program containing a loop over a symbolic range holds at every ν for which
 the loop counts are nonnegative. An assertion A == B of scalars, states or operators is proved
-as A.sem V = B.sem V, for operators at every input in range where needed. A
+as A.sem V = B.sem V, for operators at every input in range where needed. An assertion abs(E)
+== c with an inner product in E and c >= 0 is proved as E conj(E) = c^2, and named "both sides
+squared" in the file. A
 measured distribution is proved as one theorem per branch (the branch's probability is
 |<value|psi>|^2), one that the probabilities sum to 1, one that <psi|psi> = 1 and, for a
 function of the outcomes or an expression of measured values, one that every outcome maps
@@ -107,7 +121,27 @@ which equals v there.
 4. THE MEANING OF A PROGRAM
 ---------------------------
 
-The left side is built from the program's syntax trees, never from the engine's results.
+The left side is built from the program's syntax trees. A result of the engine enters it only as a
+candidate that the file proves (the norm of normalise, the invariant of a loop, an inverse, a
+matrix power, a diagonal, a characteristic or minimal polynomial) or as the layout of a register
+(section 7). What a name stands for is settled as follows.
+
+  - A variable is read as its value when its defining expression is arithmetic: numbers, declared
+    symbols, functions of LANGUAGE.txt and of the program, and variables of the same kind. A
+    variable defined otherwise, by an inner product, a trace, a measurement, rand or arg, or
+    assigned from Python, is certified itself by its own expression, but a result that reads it
+    is refused. An assertion reads such a variable as its defining expression where everything
+    that expression reads is still as it was when the variable was defined.
+  - A state, gate, function or channel updated in a block whose if, while or for reads such a
+    variable is refused, with every result that reads it, whichever way the decision went. The
+    same holds for every result after an assume that reads one, or that such a block contains.
+  - Each update is translated with the variables of the moment it ran. A gate, function or channel
+    with two different definitions in one run is refused with every result that reads it, and so
+    is an operator named by an expression, or a channel, whose variables were assigned again.
+  - A gate that reads a variable of the program where a sum or another gate binds the same name is
+    refused.
+  - A value computed under an assumption that a later var drops is refused.
+
 Prog has the constructors
 
   Constructor          Meaning (Prog.sem)
@@ -454,13 +488,23 @@ replaced, by the congruences of LRed.
 7. WHAT IS TRUSTED
 ------------------
 
-The translation of a program's syntax into Prog (diracula.lean_lang) and of
-the printed value into an expression, both shown in the file, with the values its hypotheses give
-to coefficient atoms (section 3) and the readings of conditions (section 4.1). The normaliser and the
-meaning of Prog are proved in Lean. #print axioms of every certificate theorem lists only
-propext, Classical.choice and Quot.sound; no certificate uses an axiom of the form
-unproved_*. A result outside the certified fragment is reported as "cannot certify:
-REASON" and never certified.
+The following is not proved in Lean.
+
+  - The translation of a program's syntax into Prog (diracula.lean_lang) and of the printed value
+    into an expression, both shown in the file, with the values its hypotheses give to
+    coefficient atoms (section 3) and the readings of conditions (section 4.1).
+  - The value of a scalar expression over numbers and symbols, and the truth of a condition over
+    such values that an if, while or for decides: both are found by the engine's exact
+    arithmetic (sympy and the functions of LANGUAGE.txt) under the assumptions of the program.
+    The file shows the value, not the expression of a variable or a function body it came from.
+  - The layout of a register, its width and dimension, where the program leaves it open: the file
+    shows the levels used.
+  - The order of the updates of a run, and that the file belongs to the program it names.
+
+The normaliser and the meaning of Prog are proved in Lean. #print axioms of every certificate
+theorem lists only propext, Classical.choice and Quot.sound; no certificate uses an axiom of the
+form unproved_*. A result outside the certified fragment is reported as "cannot certify: REASON"
+and no file is written.
 
 8. THE MIRROR
 -------------
@@ -489,8 +533,9 @@ The following results are outside the certified fragment and are reported as "ca
 certify".
 
 10.1 Values the program does not determine
-Results that read rand, a branch on a value that is not concrete, or a state assigned from
-Python have no syntax tree to translate.
+Results that read rand, arg, a state or value assigned from Python, or a branch on a value that is
+not concrete have no syntax tree to translate. Results that read a variable holding an inner
+product, a trace or a measurement, or a name defined twice, are refused (section 4).
 
 10.2 Operators and layouts
   - an outer product |psi><psi| or a state read on registers of other widths than the state was

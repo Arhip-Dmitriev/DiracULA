@@ -684,6 +684,17 @@ everywhere over the range are never equal:
 A symbol of concrete range, such as x under assume x < 8, is also read digit by digit where
 floor, % and bit of it meet a sum.
 
+A condition that contradicts the assumptions before it is an error, and is not recorded, where
+the contradiction shows by putting in the values equations fix or from two of the inequalities:
+
+    assume x == 2
+    assume x == 3          error: assumption contradicts the ones before it: x == 3
+
+A longer contradiction, such as x < y, y < z and z < x, is not detected. Declaring a name again
+without a value, var x, drops every assumption that mentions x. The new x is the same symbol as
+the old one: a state or variable computed before keeps the form it got under the dropped
+assumptions.
+
 14.2 Assertions
 
     assert CONDITION
@@ -699,27 +710,37 @@ status 1.
 
 writes, for each name, a Lean 4 file stating and proving that the value the program computes
 for NAME equals the closed form the engine prints, for every value of the size symbols,
-parameters and output registers (LEAN.txt). NAME is a state, a scalar variable or
+parameters and output registers within the bounds the file states (LEAN.txt, section 3). NAME is a state, a scalar variable or
 a variable holding a measured distribution. The file is <script>_<name>.lean next to the
 script, or in the directory given by --certify (SHELL.txt, section 3.5), with s_ before a
 script name that does not begin with a letter; a name certified again gets a numbered file. One line is printed per name:
 
     lean: wrote FILE (N axioms: NAMES)
+    lean: wrote FILE (N axioms: NAMES; for BOUNDS)
 
-A result outside the certified fragment is an error, "cannot certify NAME: REASON"; it is
-never certified incorrectly. normalise of a ket is certified, alone and inside a larger
-expression, when the norm is a positive constant times powers of square roots of the
-dimensions. The following cannot be certified: rand, a while or if whose condition depends
-on a value that is not concrete, normalise of a bra or of a density matrix, normalise by a norm
-that depends on a complex parameter, floating-point format specs, states assigned from Python,
-and results whose proof needs an identity the normaliser does not prove (LEAN.txt, section 10).
+A result outside the certified fragment is an error, "cannot certify NAME: REASON", and no
+file is written. LEAN.txt, section 7, lists what a file leaves unproved. normalise of a ket
+is certified, alone and inside a larger expression, when the norm is a positive constant
+times powers of square roots of the dimensions. The following cannot be certified: rand and
+arg, a while or if whose condition depends on a value that is not concrete, a result that
+reads a variable holding an inner product, a trace or a measurement, directly or in a
+condition or loop bound (an assert may read an inner product or a trace whose states are
+unchanged since), a result that reads a gate, function or channel defined twice in the run
+(LEAN.txt, section 4), normalise of a bra or of a density matrix, normalise by a norm that
+depends on a complex parameter, floating-point format specs, states assigned from Python,
+and results whose proof needs an identity the normaliser does not prove (LEAN.txt, section
+10).
 
 A condition of ifelse is certified when it compares integer expressions with ==, !=, <, <=, >
 or >=, joined by and, or, not, over summation indices, the values of a gate's registers and
 parameters an assume statement bounds from above (LEAN.txt, section 4).
 
-Every assume statement becomes a hypothesis of each certificate written after it. Under
---certify, an assert passes only when the certificate of its equation is written.
+A result can need a lower bound on a symbol that no assume statement gives, such as n >= 1 or d
+>= 2. The printed line and the header of the file list each such bound. Every assume statement
+over integer symbols becomes a hypothesis of each certificate written after it; the header lists
+the others as not among the hypotheses. A result whose hypotheses no values found meet together,
+as after assume n < 1 for a result that needs n >= 1, is an error. Under --certify, an assert
+passes only when the certificate of its equation is written.
 
 
 15. RANDOMNESS AND SCRIPT ARGUMENTS

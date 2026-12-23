@@ -363,3 +363,11 @@ class TestRangeWidths:
         source = f"var n\n{fact}\n|s> = sum(x in 0..{size}){{ |x> }}\nvar r = <s|s>"
         for n in (0, 2, 4):
             assert value(source, n=n) == 2 ** (n // 2 if fact else n * (n - 1) // 2)
+class TestLoops:
+    def test_operators_applied_in_place(self) -> None:
+        head = "var n\n|p> = |+> @ |0>^@n\ngate B = |c>|x> -> |c>|x xor c*2^j>\nfor j in 0..n "
+        shown = [
+            Interpreter().execute(f"{head}{{ {step} }}\nshow(|p>)")
+            for step in ("B|p>", "|p> = B|p>", "I^@(n+1) B|p>")
+        ]
+        assert shown[0] == shown[1] == shown[2]

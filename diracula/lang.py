@@ -1654,10 +1654,11 @@ class Interpreter:
             text = stmt.strip()
             if not text:
                 continue
-            toks = tokenize(text)
-            if not (toks[0].kind == "ket" and len(toks) > 1 and toks[1].text == "="):
+            toks = self._update_toks(text)
+            if toks is None:
                 raise LangError(
-                    f"a loop over the symbolic range {lo}..={hi} may only update states (|s> = ...)"
+                    f"a loop over the symbolic range {lo}..={hi} may only update states "
+                    "(|s> = ... or U|s>)"
                 )
             name = toks[0].text.strip()
             if name not in self.states:
@@ -1689,6 +1690,24 @@ class Interpreter:
         for name, (value, cur, step, probes) in folded.items():
             self.states[name] = value
             self._record_loop(name, steps[name], var, j, lo, hi, cur, step, probes)
+
+    def _update_toks(self, text: str) -> list[Tok] | None:
+        """The tokens of ``|s> = ...``, with ``U V |s>`` read as ``|s> = U V |s>``; None for
+        any other statement."""
+        toks = tokenize(text)
+        if toks[0].kind == "ket" and len(toks) > 1 and toks[1].text == "=":
+            return toks
+        if toks[0].text in _STATEMENTS or toks[0].text in _BLOCK_WORDS:
+            return None
+        p = self._parser(toks)
+        node = p.expr()
+        if not (p.done() and isinstance(node, Juxt)):
+            return None
+        while isinstance(node, Juxt):
+            node = node.right
+        if not isinstance(node, Braket) or node.bra or not _IDENT.fullmatch(node.content.strip()):
+            return None
+        return tokenize(f"|{node.content.strip()}> = {text}")
 
     def _loop_step(
         self,

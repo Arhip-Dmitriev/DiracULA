@@ -3184,7 +3184,10 @@ class Interpreter:
         if not p.done():
             raise LangSyntaxError(f"cannot read the ket |{text}>")
         value = self._scalar(self._eval_node(ast, ctx), f"|{text}>")
-        if value.is_integer is False or (value.is_Integer and value < 0):
+        held = {v.bound.symbol: (v.bound.lo, v.bound.hi) for v in ctx.locals.values() if v.bound}
+        with P.ranged(held):
+            negative = value.is_negative or P.overflows(-value, sympy.S.One)
+        if value.is_integer is False or negative:
             raise LangTypeError(f"|{text}> needs a non-negative integer value")
         local = ctx.locals.get(ast.id) if isinstance(ast, Name) else None
         explicit = dim is not None
@@ -3212,6 +3215,14 @@ class Interpreter:
         if concrete and int(value) >= int(dim) ** int(width):  # type: ignore[arg-type]
             digits = "one digit" if width == 1 else f"{width} digits"
             raise LangTypeError(f"|{text}>: {value} does not fit in {digits} of base {dim}")
+        if not concrete and dim is not None and width is not None:
+            size = dim**width
+            with P.ranged(held):
+                beyond = P.overflows(value, size)
+            if beyond:
+                where = "" if value.atoms(sympy.Dummy) else f": {value}"
+                shown = f"|{text}>{where} is not a level of a register of {size} levels"
+                raise LangTypeError(shown.replace("**", "^"))
         return P.basis(value, width, dim)
 
     def _sum(self, node: SumNode, ctx: Ctx) -> object:

@@ -371,6 +371,29 @@ class TestRangeWidths:
             assert value(source, n=n) == 2 ** (n // 2 if fact else n * (n - 1) // 2)
 
 
+class TestLevels:
+    @pytest.mark.parametrize(
+        "source",
+        [
+            "assume n >= 2\n|s> = |2^n-1>_2^@n",
+            "|s> = |n>_n",
+            "|s> = |2^n+n>_(2^n)",
+            "|s> = sum(x in 0..n){ |x+n>_n }",
+            "assume n >= 8\n|s> = |n>_8",
+            "var k: int\nassume k < 0\n|s> = |k>_4",
+        ],
+    )
+    def test_a_value_outside_its_register_is_refused(self, source: str) -> None:
+        with pytest.raises(LangError, match="not a level|non-negative"):
+            Interpreter().execute(f"var n\n{source}")
+
+    @pytest.mark.parametrize(
+        "ket", ["|2^n-1>_2^@n", "|n-1>_n", "|1>_n", "|(2^n+n)%2^n>_(2^n)", "|3^n>_(2^n)"]
+    )
+    def test_a_value_that_may_fit_is_kept(self, ket: str) -> None:
+        Interpreter().execute(f"var n\n|s> = {ket}")
+
+
 class TestLoops:
     def test_operators_applied_in_place(self) -> None:
         head = "var n\n|p> = |+> @ |0>^@n\ngate B = |c>|x> -> |c>|x xor c*2^j>\nfor j in 0..n "

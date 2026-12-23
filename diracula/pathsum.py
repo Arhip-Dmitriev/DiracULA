@@ -737,6 +737,10 @@ def _lower(e: Expr) -> Expr | None:
         if least is None and e.is_nonnegative:
             least = sympy.S.One if e.is_integer and e.is_positive else sympy.S.Zero
         return max((x for x in (known, least) if x is not None), default=None)
+    c, x = e.as_coeff_Mul()
+    if c.is_negative and x.is_Symbol:
+        top = (_RANGES.get() or {}).get(x, (None, sympy.oo))[1]
+        return c * top if top.is_number and top.is_finite else None
     if e.is_Add or e.is_Mul:
         lows = [x for a in e.args if (x := _lower(a)) is not None]
         if len(lows) < len(e.args):
@@ -2389,7 +2393,7 @@ def _at_least(hi: Expr, v: Expr) -> bool:
     being ``d^w - 1``-like and growing in each symbol."""
     syms = [x for x in hi.free_symbols if not isinstance(x, sympy.Dummy)]
     least = {x: _lower(x) for x in syms}
-    if not syms or not all(x is not None and x >= 0 for x in least.values()):
+    if hi.has(sympy.Mod) or not syms or not all(x is not None and x >= 0 for x in least.values()):
         return False
     low = hi.xreplace(least)
     if not low.is_Integer or low < v:
@@ -2533,6 +2537,12 @@ def nested_top(b: Bound, others: Sequence[Bound]) -> Expr | None:
 def holds_values(d: Expr, top: Expr) -> bool:
     """Whether one digit of base ``d`` provably holds every value up to ``top``."""
     return _reaches(d - 1, top)
+
+
+def overflows(v: Expr, size: Expr) -> bool:
+    """Whether ``v >= size`` provably holds."""
+    gap = expand(v - size)
+    return _reaches(gap, sympy.S.Zero) or _at_least(gap, sympy.S.Zero)
 
 
 def filled_width(s: State, k: int, d: Expr) -> Expr | None:

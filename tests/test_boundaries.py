@@ -161,6 +161,13 @@ var r = <q|p>"""
 
         agrees(source, overlap, grid(n=(0, 1), w=(0, 1)) + grid(n=(2,), w=(3, 7)))
 
+    def test_zero_state_binds_no_index(self) -> None:
+        interp = Interpreter(style="ascii")
+        out = interp.execute(
+            "var n\n|p> = sum(y in 0..2*n){ |y>_(2*n) }\n|z> = |p> - |p>\nshow(|z>)"
+        )
+        assert out == "|z>_(2*n) = 0 |0>_(2*n)"
+
     @pytest.mark.parametrize("weight", ["(x%4)^2", "dot(x,3)^2", "floor(x/2)^2", "bit(x,1)^2"])
     def test_powers_of_functions_in_latex(self, weight: str) -> None:
         interp = Interpreter(style="latex")

@@ -2144,7 +2144,7 @@ def _eliminate_deltas(t: Term, limits: dict[sympy.Symbol, Expr] | None = None) -
     while changed:
         changed = False
         if any(_size(b).is_nonpositive for b in t.bound):
-            return Term(sympy.S.Zero, (), t.kets)
+            return Term(sympy.S.Zero, (), (sympy.S.Zero,) * len(t.kets))
         for f in sympy.Mul.make_args(t.amp):
             if not isinstance(f, sympy.KroneckerDelta):
                 continue
@@ -2749,8 +2749,18 @@ def simplify(s: State) -> State:
     if terms and all(not t.bound and all(k.is_Integer for k in t.kets) for t in terms):
         terms.sort(key=lambda t: tuple(int(k) for k in t.kets))
     if not terms:
-        terms = [Term(sympy.S.Zero, (), s.terms[0].kets if s.terms else ())]
+        terms = [_nothing(s.terms)]
     return _with(s, terms=terms)
+
+
+def _nothing(terms: Sequence[Term]) -> Term:
+    """The zero term on the registers of ``terms``, at the first kets where no index is bound."""
+    if not terms:
+        return Term(sympy.S.Zero, (), ())
+    kets, held = terms[0].kets, {b.symbol for b in terms[0].bound}
+    if any(held & k.free_symbols for k in kets):
+        kets = (sympy.S.Zero,) * len(kets)
+    return Term(sympy.S.Zero, (), kets)
 
 
 def _delta_parts(t: Term) -> list[Term]:
@@ -2821,7 +2831,7 @@ def collect(s: State) -> State:
         if amp != 0:
             terms.append(Term(amp, t.bound, t.kets))
     if not terms:
-        terms = [Term(sympy.S.Zero, (), s.terms[0].kets if s.terms else ())]
+        terms = [_nothing(s.terms)]
     return _with(s, terms=terms)
 
 

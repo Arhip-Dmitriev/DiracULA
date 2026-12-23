@@ -100,6 +100,20 @@ var r = <u|b>"""
             grid(n=range(1, 5), w=range(4)),
         )
 
+    def test_geometric_sum_beside_a_case_split(self) -> None:
+        source = """var d
+var w
+|p> = sum(x in 0..d){ ifelse(x % 2 == 0, 1, i) * e^(2*pi*i*w*x/d) |0>_d }
+|q> = sum(x in 0..d){ |x>_d }
+var r = <q|p>"""
+
+        def total(d: int, w: int) -> complex:
+            return sum(
+                (1j if x % 2 else 1) * cmath.exp(2j * cmath.pi * w * x / d) for x in range(d)
+            )
+
+        agrees(source, total, grid(d=range(2, 6), w=range(4)))
+
     def test_fourier_sum_with_an_unbounded_parameter(self) -> None:
         source = """var d
 var s

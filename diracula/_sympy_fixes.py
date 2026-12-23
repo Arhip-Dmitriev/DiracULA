@@ -17,7 +17,8 @@
 integer coefficients reduce mod q, anything else stays unevaluated; other inputs go to sympy's
 own ``eval``, whose nested calls stop at a fixed depth. ``powsimp`` gets ``exp`` exponents
 expanded into sums, retries an input it asserts on with powers of ``I`` written as exponentials,
-and returns the input unchanged if that fails too.
+and returns the input unchanged if that fails too. ``Piecewise`` is not rewritten in
+``KroneckerDelta`` when a value divides by an expression in the symbols of an earlier condition.
 ``trig_split`` finds no split of two terms whose ratio has a power of -1 other than -1 itself.
 """
 
@@ -30,6 +31,7 @@ import sympy  # type: ignore[import-untyped]  # sympy ships no py.typed marker
 
 _ORIGINAL = sympy.Mod.eval.__func__
 _POWSIMP = sympy.powsimp
+_AS_DELTAS = sympy.Piecewise._eval_rewrite_as_KroneckerDelta
 _FU: Any = import_module("sympy.simplify.fu")
 _TRIG_SPLIT = _FU.trig_split
 _NESTED: list[None] = []
@@ -110,6 +112,23 @@ def _eval(cls: type, p: sympy.Expr, q: sympy.Expr) -> sympy.Expr | None:
     return cls(sympy.Mul(*args), q)
 
 
+def _splits(p: sympy.Piecewise) -> bool:
+    """Whether a value of ``p`` divides by an expression in the symbols of an earlier
+    condition."""
+    seen: set[sympy.Basic] = set()
+    for value, cond in p.args:
+        for x in value.atoms(sympy.Pow):
+            if x.exp.is_number and x.exp.is_negative and seen & x.base.free_symbols:
+                return True
+        seen |= cond.free_symbols
+    return False
+
+
+def _as_deltas(p: sympy.Piecewise, *args: Any, **kwargs: Any) -> sympy.Expr | None:
+    """sympy's own rewriting in ``KroneckerDelta``; None where :func:`_splits`."""
+    return None if _splits(p) else _AS_DELTAS(p, *args, **kwargs)
+
+
 def _trig_split(a: sympy.Expr, b: sympy.Expr, two: bool = False) -> Any:
     """sympy's own ``trig_split``; None for a ratio with a power of -1 other than -1."""
     for part in _FU.Factors(a).normal(_FU.Factors(b)):
@@ -119,6 +138,7 @@ def _trig_split(a: sympy.Expr, b: sympy.Expr, two: bool = False) -> Any:
 
 
 sympy.Mod.eval = classmethod(_eval)
+sympy.Piecewise._eval_rewrite_as_KroneckerDelta = _as_deltas
 sympy.powsimp = _powsimp
 _FU.trig_split = _trig_split
 sympy.core.cache.clear_cache()

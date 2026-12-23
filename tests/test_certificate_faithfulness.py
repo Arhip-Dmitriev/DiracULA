@@ -224,6 +224,11 @@ class TestOutcomes:
         _, text = certificate(source, "m", tmp_path)
         assert "1 < 2 ∧ " in statement(text, "m_outcomes")
 
+    def test_a_value_listed_for_several_outcomes_is_refused(self, tmp_path: Path) -> None:
+        source = "var n\n|r> = sum(x in 0..2^n){ 1/sqrt(2^n)|x> }\nvar q = (measure|r>) % 4"
+        with pytest.raises(LangError, match="several outcomes share"):
+            certificate(source, "q", tmp_path)
+
     def test_a_negative_outcome_is_refused(self, tmp_path: Path) -> None:
         with pytest.raises(LangError, match="the outcome expression -2"):
             certificate("|b> = H|0>\nvar q = 1 - 2*measure|b>", "q", tmp_path)

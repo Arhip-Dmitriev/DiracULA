@@ -6394,6 +6394,10 @@ class Certifier:
         fn = self.outcome_fn
         if len(mapped.branches) == 1 and not mapped.branches[0].free:
             return self.pushforward_one(name, raw, mapped)
+        for m in mapped.branches:
+            for r in sympy.sympify(m.value).atoms(sympy.Mod):
+                if r.free_symbols & {b.symbol for b in m.free}:
+                    raise CertifyError("a printed value {} that several outcomes share", m.value)
         used: list[int] = []
         claims = []
         for br in raw.branches:

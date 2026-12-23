@@ -5078,9 +5078,22 @@ def _integer_parts(u: Expr, m: Expr) -> Iterator[tuple[Expr, Expr]]:
         yield whole, expand(u - m * whole)
 
 
+def _rounded(e: sympy.Basic) -> bool:
+    """Whether ``e`` is a floor or ceiling that is an integer wherever its logarithms of
+    non-negative numbers are finite."""
+    if not isinstance(e, (sympy.floor, sympy.ceiling)):
+        return False
+    real = e.args[0].replace(
+        lambda x: isinstance(x, sympy.log) and _nonnegative(x.args[0]),
+        lambda _: sympy.Dummy(real=True),
+    )
+    return bool(e.func(real).is_integer)
+
+
 def integral(w: Expr) -> bool:
     """Whether ``w`` is provably an integer: by its terms, by a :func:`divisible` fact, or as
     a polynomial in one integer symbol whose finite differences at 0 are integers."""
+    w = w.replace(_rounded, lambda _: sympy.Dummy(integer=True))
     if any(rest == 0 for _, rest in _integer_parts(w, sympy.S.One)):
         return True
     if len(w.free_symbols) != 1:

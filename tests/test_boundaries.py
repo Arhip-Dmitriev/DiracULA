@@ -370,6 +370,15 @@ class TestRangeWidths:
         for n in (0, 2, 4):
             assert value(source, n=n) == 2 ** (n // 2 if fact else n * (n - 1) // 2)
 
+    @pytest.mark.parametrize("width", ["bitlen(N)", "2*floor(log(N))", "ceil(log(N+1)/2)"])
+    def test_a_rounded_logarithm_is_an_integer_width(self, width: str) -> None:
+        source = f"var N\nvar m = {width}\n|s> = sum(x in 0..2^m){{ |x> }}\nvar r = <s|s>"
+        assert abs(value(source, N=6) - 2 ** {"b": 3, "2": 2, "c": 1}[width[0]]) < 1e-9
+
+    def test_a_rounded_logarithm_that_may_be_complex(self) -> None:
+        with pytest.raises(LangError, match="may not be an integer"):
+            Interpreter().execute("var N\n|s> = sum(x in 0..2^floor(log(N-3))){ |x> }")
+
 
 class TestLevels:
     @pytest.mark.parametrize(

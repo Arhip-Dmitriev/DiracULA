@@ -171,9 +171,10 @@ In **beta and under active development**: the language and the API are unstable 
 between releases. Known limits:
 
 - An `assert` whose condition does not reduce to a truth value counts as undecided, and fails.
-- Programs using `rand`, a branch on a value that is not concrete, `normalise`, floating-point
-  format specs or states assigned from Python cannot be certified; nor can results that need an
-  identity the normaliser does not prove yet.
+- Programs using `rand`, a branch on a value that is not concrete, `normalise` of a density
+  matrix, floating-point format specs or states assigned from Python cannot be certified; nor can
+  results that need an identity the normaliser does not prove yet. `normalise` of a ket is
+  certified.
 - An amplitude outside the ZX scalar and phase grammar, such as `cos(t)` of a real symbol, has no
   ZX view.
 

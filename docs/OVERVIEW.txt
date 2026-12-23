@@ -26,6 +26,8 @@ ships a Lean 4 library against which its results can be certified.
   -------------------  ----------------------------------------------------------------------
   diracula.pathsum     Values: symbolic path sums, operators, closed-form summation, Born
                        distributions and mixed states.
+  diracula.circular    The canonical form of trigonometric and root amplitudes: sums of
+                       c sqrt(m) e^(iA), c in a cyclotomic field, m a squarefree integer.
   diracula.lang        The parser and interpreter of the language.
   diracula.operators   Adjoints, inverses, powers and functions of operators, traces, partial
                        measurements and channels.
@@ -42,7 +44,9 @@ ships a Lean 4 library against which its results can be certified.
   diracula/lean        The Lean library DiracULA over Mathlib: Base, Sym, SymNorm, SymCanon
                        (symbolic sums and their normaliser), LSym, LDigit, LTable, LCanon
                        (integer atoms), LPass (rewriting under facts), Lang (the meaning of
-                       programs).
+                       programs), LCond (the readings of conditions), Gauss, LGauss
+                       (quadratic Gauss sums), LRep (repeated digits), LLoc, LLocal
+                       (products over digits), LRed (long programs in steps).
 
 
 3. VALUES ARE PATH SUMS
@@ -98,9 +102,10 @@ syntax, equals the printed closed form for every value of its size symbols (LEAN
 -----------------
 
   - An assertion whose condition does not reduce to a truth value fails as undecided.
-  - Programs using rand, a branch on a value that is not concrete, floating-point format
-    specs or states assigned from Python cannot be certified; nor can results whose proof
-    needs an identity the normaliser does not prove yet (LEAN.txt, section 10).
+  - Programs using rand, a branch on a value that is not concrete, normalise of a density
+    matrix, floating-point format specs or states assigned from Python cannot be certified;
+    nor can results whose proof needs an identity the normaliser does not prove yet
+    (LEAN.txt, section 10).
   - An amplitude outside the ZX scalar and phase grammar, such as cos(t) of a real symbol t,
     has no ZX view.
   - A symbolic power of an operator outside the classes of LANGUAGE.txt, section 8.7, fails:
@@ -113,7 +118,7 @@ syntax, equals the printed closed form for every value of its size symbols (LEAN
     is substituted.
   - Results of the operations of LANGUAGE.txt, sections 8.7, 8.8, 11.4, 11.5 and 20, whose
     proof needs amplitudes outside the normaliser's grammar are not certified (LEAN.txt,
-    section 10.2).
+    section 10.7).
   - The Python API is not yet stable between releases.
 
 

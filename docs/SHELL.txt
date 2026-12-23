@@ -79,7 +79,8 @@ The two options below are mutually exclusive.
                  statement prints and of every assert into DIR, one file per result named
                  <script>_<name>.lean. Each certificate is reported on one line,
                  "lean: wrote FILE (N axioms: NAMES)"; a result that cannot be certified is
-                 reported as "lean: cannot certify NAME: REASON". Under --certify an assert
+                 reported as "lean: cannot certify NAME: REASON", once for the same value
+                 when a certify statement repeats a show statement. Under --certify an assert
                  passes only when its certificate is written (and checked, with --check).
   --check        Check every certificate written, by certify or --certify, with
                  lake env lean in the bundled Lean project, and report

@@ -80,7 +80,7 @@ is a keyword only directly after ^ (section 8.7).
                 certify channel
   Keywords      xor in and or not else sum matrix
   Functions     sqrt exp abs floor ceil gcd min max bit dot powmod bitlen denom known ifelse
-                cos sin tan log arg rand normalise adj inv tr keep depolarize dephase
+                xorladder cos sin tan log arg rand normalise adj inv tr keep depolarize dephase
                 amp_damp
   Constants     pi e i
   Styles        render plot unicode ascii latex
@@ -626,12 +626,38 @@ A bare expression prints nothing unless verbose mode is on, in which case it is 
     if CONDITION { STATEMENTS } [else { STATEMENTS }]
 
 The range of a for loop follows section 10.1. Over a concrete range the body runs once per
-value. Over a symbolic range the body may contain only state updates, |s> = EXPRESSION; each
-update is evaluated once with the loop variable symbolic and folded over the whole range, so
-the result is again a closed form. Any other statement in such a loop is an error.
+value. Over a symbolic range the body may contain only state updates, |s> = EXPRESSION; the
+updates are composed in order, evaluated once with the loop variable symbolic, and folded over
+the whole range, so the result is again a closed form. Any other statement in such a loop is an
+error, and so is a loop whose composed step has no closed form over the range.
+
+A step that maps basis states to basis states is folded when every register it changes takes one
+of these forms, for the loop variable j and an integer stride k:
+
+  y -> y*G % M          with one or several multiplications in the body, all of the same modulus,
+                        also where a condition guards them, as in
+                        ifelse(y < 2^n, y*G % 2^n, y);
+  y -> y xor h*2^j      with h a bit of another register, or a bit of the same register at a
+                        position the loop does not change: a fan-out from a fixed bit;
+  y -> y xor bit(y, j)*2^(j+k)
+                        a bit ladder, k of either sign and j ascending or, written n-1-j,
+                        descending; the result is a floor, a shift or xorladder (section 16.1);
+  y -> y xor bit(x, j)*2^m
+                        bits of another register, copied in place or summed into the fixed bit m
+                        as a parity.
+
+The following are refused: bits taken in reversed order; two ladders in one register; a ladder
+under a control; a bit not known to lie inside its register; a phase that depends on a register
+the loop changes; xor and multiplication on the same register, in either order and also when the
+multiplication is guarded; and a step that maps a basis state to a superposition. A range that may
+have a negative length, such as 1..n for a width n, is refused with a request to bound its symbols
+by an assume statement, here assume n >= 1; only a bit ladder, which an empty range leaves
+unchanged, needs none.
 
 The condition of while and if must evaluate to a concrete truth value; a condition that
-remains symbolic is an error. Variables assigned inside a block remain assigned after it.
+remains symbolic is an error. Variables assigned inside a block remain assigned after it. When a
+for, while or if block fails, every name the block would update is left without a value, and
+reading one is an error until it is assigned again (section 18).
 
 
 14. ASSUMPTIONS, ASSERTIONS AND CERTIFICATES
@@ -681,10 +707,16 @@ script name that does not begin with a letter; a name certified again gets a num
     lean: wrote FILE (N axioms: NAMES)
 
 A result outside the certified fragment is an error, "cannot certify NAME: REASON"; it is
-never certified incorrectly. The following cannot be certified: rand, a while or if whose
-condition depends on a value that is not concrete, normalise, floating-point format specs,
-states assigned from Python, and results whose proof needs an identity the normaliser does
-not prove (LEAN.txt, section 10).
+never certified incorrectly. normalise of a ket is certified, alone and inside a larger
+expression, when the norm is a positive constant times powers of square roots of the
+dimensions. The following cannot be certified: rand, a while or if whose condition depends
+on a value that is not concrete, normalise of a bra or of a density matrix, normalise by a norm
+that depends on a complex parameter, floating-point format specs, states assigned from Python,
+and results whose proof needs an identity the normaliser does not prove (LEAN.txt, section 10).
+
+A condition of ifelse is certified when it compares integer expressions with ==, !=, <, <=, >
+or >=, joined by and, or, not, over summation indices, the values of a gate's registers and
+parameters an assume statement bounds from above (LEAN.txt, section 4).
 
 Every assume statement becomes a hypothesis of each certificate written after it. Under
 --certify, an assert passes only when the certificate of its equation is written.
@@ -728,6 +760,10 @@ which is never sampled.
   dot(x, y)         the number of bits set in both x and y; (-1)^dot(x, y) is a Pauli Z
                     string
   dot(x, y, d)      the sum of products of aligned base-d digits of x and y
+  xorladder(x, k, lo, hi)
+                    x with bit t, for each t in lo..hi-1, replaced by the parity of its
+                    bits t, t - k, t - 2k, ... inside lo..hi-1; k is a nonzero integer.
+                    xorladder(5, 1, 0, 4) = 3
   powmod(b, e, m)   b^e mod m, by modular exponentiation
   bitlen(N)         the number of bits of N; floor(log2 N) + 1 for symbolic N
   denom(x, N)       the denominator of the best rational approximation of x with
@@ -789,6 +825,9 @@ the next line; the diracula command then exits with status 1. Typical messages:
     error: unclosed ket at column 17
     error: 'pi' is reserved
     error: assertion failed: x == 2
+    error: cannot run the loop symbolically: the loop phase depends on a register the loop
+           changes
+    error: |b> has no value: the for block that updates it failed; assign it again
 
 The interpreter raises LangSyntaxError for text that does not parse, LangTypeError for a value
 of the wrong kind, and LangError for any other statement that cannot be executed.

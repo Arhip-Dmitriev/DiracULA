@@ -4,7 +4,8 @@ DIRACULA DOCUMENTATION
 Lean 4 Certificates of Language Results
 
 Applies to: DiracULA 0.1.x
-Lean library: diracula/lean (DiracULA: LSym, LDigit, LTable, LCanon, LPass, Lang; Lean 4.35.0)
+Lean library: diracula/lean (DiracULA: LSym, LDigit, LTable, LCanon, LPass, Lang, LCond,
+              LRed, LRep, LLoc, LLocal; Lean 4.35.0)
 Requires: Mathlib
 Exporter: diracula.lean_lang (with its mirror diracula.lean_lsym)
 
@@ -33,8 +34,10 @@ See INSTALL.txt, section 3. In brief, from the library directory diracula/lean:
 The library DiracULA depends on Mathlib only. Base, Sym, SymNorm and SymCanon define symbolic
 sums and their verified normaliser (section 6.1); LSym, LDigit, LTable and LCanon extend them
 with integer atoms; LPass rewrites atoms under facts about free variables (section 6.3); Lang
-gives programs their meaning; Gauss proves the quadratic Gauss sum and LGauss closes such sums
-in a normal form (section 6.4). In the shell,
+gives programs their meaning; LCond proves the readings of conditions (section 4.1); Gauss proves
+the quadratic Gauss sum and LGauss closes such sums in a normal form (section 6.4); LRep closes
+sums over repeated digits (section 6.5), LLoc and LLocal products over the digits (section 6.6),
+and LRed replaces the parts of a long program by their normal forms (section 6.7). In the shell,
 --certify DIR writes certificates and --check checks each with Lean (SHELL.txt, section 3.5).
 
 
@@ -55,8 +58,15 @@ i is ν i, input register i of a gate is ν (IN + i), each parameter of the prog
 symbol) is ν (2000 + k). The theorem holds for every V and every ν, so for every value of
 the symbols. Its hypotheses state the range facts used: 2 ≤ d for each dimension, n : ℕ
 with ρ.dv k = d ^ n for each register of d^n levels (d ^ (n + c) for the least offset c of
-the program, every other power of d written over it), 1 ≤ n where the result needs it, and
-one hypothesis per assume statement.
+the program, every other power of d written over it), 1 ≤ n where the result needs it, a
+greater lower bound L ≤ n or L ≤ d where a condition compares an index with a constant the
+register must hold (section 4.1), and one hypothesis per assume statement. A width n that is also
+a size, as in 1/sqrt(n) or a sum over 0..n, is a dimension of its own with the hypothesis
+V.ρ.dv k = n. A number raised to a digit sum or to n, such as (1 + e^(i pi/4))^popcount(x), is a
+coefficient atom with the hypothesis V.ρ.atom 2k = cyD M a, its value Σ q ω_M^j over the pairs
+(j, q) of a. The probability of an outcome that reads an index k may need its range, stated as
+RgOK V RG ν with RG the pairs (index, size). A printed value that compares a size with 1, such as
+[d^n = 1], is certified without the hypothesis 1 ≤ n unless an assume statement gives it.
 V.ρ.OK states that every dimension is positive, every coefficient atom is nonzero and the
 atoms come in conjugate pairs (atom 2j + 1 is the conjugate of atom 2j), so that a result
 with complex parameters holds for every nonzero value of them. An integer parameter that only
@@ -86,7 +96,9 @@ normalise(s), shown or inside a larger expression, is proved as
     ∀ ν, axDen V ν R = ((Real.sqrt (⟨s|s⟩.sem V ν).re : ℝ) : ℂ)⁻¹ * s.sem V ν
 
 from three facts: k s equals R, k² ⟨s|s⟩ = 1 and k is a positive real (nrm_cert), the first
-two by the normaliser. An operator printed as the image of a basis ket, |x> -> E(x), is proved
+two by the normaliser. k is a positive rational times powers of square roots of integers and
+of the dimensions. s is a ket; normalise of a bra or of a density matrix is not certified.
+An operator printed as the image of a basis ket, |x> -> E(x), is proved
 as the operator applied to |x> for a free x equalling E(x). An operator equality that holds only
 for reduced inputs is proved at every ν whose output and input variables lie in their ranges,
 RgOK V RG ν (certify_rg, certify_eq_rg); each such variable v is read through a new atom mod(v, D),
@@ -116,6 +128,12 @@ A gate |x>... -> body becomes the kernel of its body: the output kets as deltas 
 registers, the input registers read as the pattern variables. U^@n on a register of n
 qudits, for a one-qudit kernel c ω_d^(α x y), is the digit-wise kernel c^n ω_d^(α ddot(x, y)).
 A ket value reduced modulo its register's levels is read as a delta modulo those levels.
+A matrix M on registers of L_r levels is the kernel sum_{i,j} M_ij prod_r [o_r = i_r]
+prod_r [x_r = j_r], i_r and j_r the digits of the row i and the column j, the first register
+most significant; without a pattern its output is one register joining those it is applied to.
+In a tensor product A @ B each factor takes as many registers as it acts on (ten), a matrix
+without a pattern one. The inverse of A @ B is the product of the inverses, each with its own
+side theorem.
 The adjoint U^dagger or adj(U) of an operator on k registers is cnj (ren m U), m exchanging
 output register i and input register i for i < k: its kernel is conj(U(x, o)). Prog.sym reads
 ren m a as the expression of a renamed by rmap m, for a program a without loops whose renaming
@@ -199,6 +217,54 @@ sqrt(N - 1) = sqrt(N)/(2 q_N). Unlike a coefficient atom, they are fixed functio
 the theorem has no hypothesis about them.
 Each Lean definition carries the .ula line it translates as a comment.
 
+4.1 Conditions
+
+A condition of ifelse is read as an indicator, a polynomial in divisibilities, exact for the
+ranges of the indices it reads: 0 ≤ x < m for a summation index, a register value or a
+remainder x mod m, 0 ≤ p ≤ c for a nonnegative parameter p with an assume statement p <= c or
+p < c + 1. With e = a - b for an equation and e = b - a for a < b:
+
+  a == b               [M | e] for a dimension monomial M > |e|, the common range where it is
+                       large enough. An index compared with a constant c, x == c, is
+                       [m | x - c] under the hypothesis c < m.
+                       [M = 1] of a size is [M | 1]. Digit sums of n base-d digits, and n
+                       itself as the sum of n ones, are compared as [d^n | e] where e is at
+                       most d - 1 in size at each digit, so that |e| ≤ n (d - 1) < d^n.
+  a < b                sum_{k<K} [M | e - 1 - k], K ≥ e and M > |e - 1 - k|; for an index x
+                       of range m, x < K is sum_{k<K} [m | x - k], K ≤ m, and x < m - c is
+                       1 - sum_{k<c} [m | x + 1 + k].
+  a > b, a >= b,       [b < a], 1 - [a < b], 1 - [b < a], 1 - [a = b].
+  a <= b, a != b
+  and, or, not         products of the indicators and of 1 minus them.
+
+LCond proves each reading:
+
+  eq_read              [e = 0] as [M | e] for |e| < M
+  index_read           [x = c] and [x = y] of indices below m
+  index_width          [x = c] on n digits, c < d^L, under L ≤ n; index_width_sharp shows it
+                       false for x = 2 on one bit
+  pair_read            [a x + y = c] of two digits
+  gcd_read, scale_read an equation divided by the common factor of its coefficients
+  size_read            [M = 1]
+  count_read,          digit sums, with n as the sum of n ones
+  width_read
+  pos_read, order_read [a < b] of expressions and of two indices
+  below_read,          [x < K] on a range of m values and on n digits, under L ≤ n for a
+  below_width          constant K ≤ d^L
+  top_read, first_read,
+  last_read            [x < m - c], [x < 1] and [x < m - 1]
+  not_read, and_read,
+  or_read, ite_read    the connectives and ifelse
+
+The bound a constant needs, L ≤ n or L ≤ d, is a hypothesis of the certificate, for example
+2 ≤ n for x == 2 on n qubits. The certificate applies the readings in its translation and does not
+invoke these lemmas. ifelse(c, A, B) in an amplitude is [c] A + (1 - [c]) B; in a ket value or
+an exponent it splits the term into the one where c holds and the one where it fails. A
+condition on an index of unknown range, such as a parameter without a bound or a register
+width, is not certified, nor is one on a bound with a non-integer coefficient over the sizes,
+such as x < 2^(n - 1) for x in 0..2^n. The amplitudes of the printed value are read in the same
+way.
+
 5. INTEGER ATOMS
 ----------------
 
@@ -212,7 +278,11 @@ functions supplied by the valuation (V.fa); no axiom describes them. Exclusive o
 read modulo 2 are read as a sum and as the variable itself. A user function whose body is a
 case split ifelse(y < L - 1, A, B), y reduced modulo the L levels of its register, is read as
 A - [L ∣ y + 1] A + [L ∣ y + 1] B; a printed call f(x) of a function of one argument is read on
-x modulo L.
+x modulo L. An argument that is not an index is read exactly: modulo the first of the context's
+modulus and L that exceeds its greatest value, and otherwise unreduced (modulus 0); a digit
+product of such an argument with no register to bound its digits is not certified. A result that
+does not close with a function defined by ifelse read as arbitrary is tried again with the
+function read as its body.
 
 For a loop variable j, d^j, floor(x/d^j) % d, x % d^j and floor(x/d^j) are the atoms power,
 digit j, low j digits and remaining digits, d a dimension or an integer; j is an argument that
@@ -339,11 +409,54 @@ sum_{y < D} is read only by a root of unity omega_D^(k y^2), k = ±1, LGauss rep
 sqrt(D)/2 (1 + i^k)(1 + omega_4^(-k D)), D read through a new atom of the dimension's value
 (gaussA), and normalises again (certify_gauss_c). This closes tr of a Fourier transform.
 
+6.5 Repeated digits and powers of a width
+
+For N = D^n, a repunit c = (N - 1)/(D - 1) and a difference a of two values below D, LRep rewrites
+
+  [N | c a]  =  [D | a] + [N | 1] - [D | a] [N | 1],
+
+exact for every n ≥ 0: |c a| ≤ N - 1, so N divides c a only for a = 0, or for N = 1. For
+N = d^w with the width w as a size, and j, k < w,
+
+  [N | d^j - d^k]  =  [w | j - k].
+
+The normal form of the difference is rewritten by these rules and normalised again
+(certify_rep). They close the norm of sum_k |k>_d^@n, whose value at n = 0 differs from the one
+at n ≥ 1, and that of sum_j |2^j> over j in 0..n. A probability that holds for an index in its
+range only, such as 1/d at the outcome k c for 0 ≤ k < d, is closed at each valuation with its
+indices in range.
+
+6.6 Terms that are products over digits
+
+For N = d^n with d a number, a term whose sums range over 0..N and whose factors read their
+variables digit by digit is a product over the n digit positions of one function of the digits
+there, by
+
+  sum_{x < d^n} prod_{i < n} g_i(x_i)  =  prod_{i < n} sum_{y < d} g_i(y)      (prod_sum_dig).
+
+The factors allowed are ω_m^(sum of digit sums and digit products), powers of cyclotomic numbers
+with such exponents, exclusive or, equality modulo N and equality of digit sums. Two terms
+with the same function of one digit are equal for every n, so a normal form whose terms cancel in
+such pairs is zero (certify_loc). The function is evaluated in Lean at every value of the free
+digits, exactly, as a rational combination of powers of ω_M; a combination is zero when it
+vanishes after 1 + ω_M^(M/p) + ... + ω_M^((p - 1) M/p) = 0 is applied for each prime p of M (cyZ).
+This covers quadratic phase sums over bits, such as the state, norm and distribution of
+H^@n CP H^@n H^@n |0> with a phase ω_8^(x . y), and H^@n T^@n H^@n |0>^@n. The certificate holds
+the free variables (FREE), the pairs (PAIRS) and the values of the bases with their inverses (BS).
+
+6.7 Long programs
+
+A program of more than 200 terms is certified in steps: a theorem <name>_red_k states that a part
+of it equals its normal form, and the main theorem is proved for the program with those parts
+replaced, by the congruences of LRed.
+
+
 7. WHAT IS TRUSTED
 ------------------
 
 The translation of a program's syntax into Prog (diracula.lean_lang) and of
-the printed value into an expression, both shown in the file. The normaliser and the
+the printed value into an expression, both shown in the file, with the values its hypotheses give
+to coefficient atoms (section 3) and the readings of conditions (section 4.1). The normaliser and the
 meaning of Prog are proved in Lean. #print axioms of every certificate theorem lists only
 propext, Classical.choice and Quot.sound; no certificate uses an axiom of the form
 unproved_*. A result outside the certified fragment is reported as "cannot certify:
@@ -377,10 +490,47 @@ certify".
 
 10.1 Values the program does not determine
 Results that read rand, a branch on a value that is not concrete, or a state assigned from
-Python have no syntax tree to translate. Every other result of the examples and benchmarks is
-certified.
+Python have no syntax tree to translate.
 
-10.2 Operations of DECARTES_SPEC.txt not yet certified
+10.2 Operators and layouts
+  - an outer product |psi><psi| or a state read on registers of other widths than the state was
+    built on, such as a register of 2^n levels against n qubits (reported as "a sum of states of
+    different layouts" or "the operator does not cover the registers");
+  - a density matrix no measurement left, and a measure inside a larger expression.
+
+10.3 Conditions
+  - a condition on a parameter without an assumed bound, such as an oracle x == w without
+    assume w < 2^n;
+  - an index expression with a non-integer coefficient, such as x/4 or 2^(n - 2 - j);
+  - a condition between digit sums whose difference can exceed d - 1 at one digit.
+
+10.4 Amplitudes and angles
+  - a coefficient over a sum of parameters, such as 1/(4 a^2 + 4 b^2), and an angle c t of two
+    symbols;
+  - a root of a sum, such as sqrt(5 - sqrt(5)), and with it the products of rotations by fixed
+    angles whose printed value holds one;
+  - the conjugate of (-1)^(q n) for a fraction q;
+  - a function of a size, such as f(n) for a user function f, as an amplitude;
+  - a sum the engine leaves unevaluated, or a scalar sum over a symbolic range;
+  - a distribution of several registers printed over their joined value, such as
+    z = [(4 k + 32 k0, p)].
+
+10.5 Bits and symbolic loops
+  - the function xorladder;
+  - a symbolic loop whose step reads or flips a bit at a position that depends on the loop
+    variable: bit ladders, copies and parities of a register;
+  - a loop of several guarded multiplications, printed with a power such as (2 y + 1)^(2 n);
+  - the digit-wise power U^@n of a gate that is neither diagonal nor c omega_d^(a x y).
+
+10.6 Identities the normaliser does not prove
+The remaining refusals are reported as "the normaliser does not close the difference": the program
+and the printed value are translated, and their difference has a normal form that is not zero.
+Among them are the 2^n - 1 of a register of ones compared with another basis state,
+<0|^@n |1>^@n = 0, a fan-out from a fixed bit, and sums of products of digits outside section 6.6,
+where the base is a symbol, an angle is a symbol, or the terms cancel in larger groups than
+pairs.
+
+10.7 Operations of DECARTES_SPEC.txt not yet certified
 Adjoints, inverses, integer and symbolic powers applied to states, traces, partial traces,
 partial and basis measurements, channels and their trace preservation, and functions of
 operators are certified (section 4). The following report "cannot certify":

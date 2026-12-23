@@ -51,7 +51,7 @@ from typing import TextIO
 
 from diracula import display as D
 from diracula import terminal as T
-from diracula.lang import Interpreter, LangError, incomplete, is_else, may_continue
+from diracula.lang import Interpreter, LangError, LangRepeated, incomplete, is_else, may_continue
 from diracula.zx.listing import DEFAULT_MODE, NotationMode
 
 HISTORY_FILE = "~/.diracula_history"
@@ -309,6 +309,9 @@ class Shell:
             return parts
         except KeyboardInterrupt:
             raise
+        except LangRepeated:
+            self.errors += 1
+            return interp.parts
         except LangError as exc:
             self.errors += 1
             return [*interp.parts, (ERROR, f"error: {exc}")]

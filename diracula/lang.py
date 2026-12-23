@@ -62,11 +62,12 @@ latest statement.
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import os
 import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import cast
+from typing import Any, cast
 
 import numpy as np
 import sympy  # type: ignore[import-untyped]  # sympy ships no py.typed marker
@@ -90,6 +91,41 @@ class LangSyntaxError(LangError):
 
 class LangTypeError(LangError):
     """A value used where its type is not allowed."""
+
+
+class LangRepeated(LangError):
+    """A refusal already printed for the same value."""
+
+
+@dataclass(frozen=True)
+class Lost:
+    """The table entry of a name left without a value; ``why`` is the error reading it gives."""
+
+    why: str
+
+
+class _Table(dict):  # type: ignore[type-arg]
+    """A name table; reading a :class:`Lost` entry raises its error."""
+
+    def __getitem__(self, name: str) -> Any:
+        return self._read(super().__getitem__(name))
+
+    def get(self, name: str, default: object = None) -> Any:
+        return self._read(super().get(name, default))
+
+    def lost(self, name: str) -> bool:
+        """Whether ``name`` has an entry without a value."""
+        return isinstance(super().get(name), Lost)
+
+    def live(self) -> dict[str, Any]:
+        """The entries that have a value."""
+        return {k: v for k, v in self.items() if not isinstance(v, Lost)}
+
+    @staticmethod
+    def _read(v: object) -> object:
+        if isinstance(v, Lost):
+            raise LangError(v.why)
+        return v
 
 
 @dataclass(frozen=True)
@@ -620,6 +656,26 @@ def _names_in(node: object) -> list[Name]:
     return out
 
 
+def _plug(node: object, name: str, value: object) -> object:
+    """``node`` with the ket ``|name>`` replaced by the tree ``value``."""
+    if isinstance(node, Braket):
+        return value if node.content.strip() == name and not node.bra else node
+    if isinstance(node, (list, tuple)):
+        return type(node)(_plug(x, name, value) for x in node)
+    if dataclasses.is_dataclass(node) and not isinstance(node, type):
+        changed = {
+            f.name: _plug(getattr(node, f.name), name, value) for f in dataclasses.fields(node)
+        }
+        return dataclasses.replace(node, **changed)
+    return node
+
+
+def _xorladder(v: sympy.Expr, k: sympy.Expr, lo: sympy.Expr, hi: sympy.Expr) -> sympy.Expr:
+    if k == 0 or not k.is_integer:
+        raise LangTypeError("the step of xorladder must be a nonzero integer")
+    return P.xorladder(v, k, lo, hi)
+
+
 def _bitlen(v: sympy.Expr) -> sympy.Expr:
     if v.is_Integer:
         return sympy.Integer(int(v).bit_length())
@@ -678,6 +734,7 @@ _FUNCS: dict[str, Callable[..., sympy.Expr]] = {
     "min": sympy.Min,
     "max": sympy.Max,
     "bit": P.bit,
+    "xorladder": _xorladder,
     "dot": lambda a, b, d=2: P.ddot(a, b, d),
     "powmod": P.powmod,
     "bitlen": _bitlen,
@@ -740,6 +797,53 @@ gate SWAP = |a>|b> -> |b>|a>
 
 _BLOCK_WORDS = ("for", "while", "if")
 _ELSE = re.compile(r"else\b")
+_TARGET = re.compile(r"var\s+([A-Za-z_]\w*)|[|<]\s*([A-Za-z_]\w*)\s*[|>]\w*\s*=")
+_DEFINERS = {"gate": "ops", "func": "funcs", "list": "lists", "channel": "channels"}
+"""The table each defining statement writes to."""
+
+
+def _targets(source: str) -> Iterator[tuple[str, str]]:
+    """``(table, name)`` for every name the statements of ``source`` may update, blocks
+    included."""
+    for stmt in _split_statements(source):
+        text = stmt.strip()
+        word = text.split(None, 1)[0] if text else ""
+        if word in _BLOCK_WORDS:
+            at = text.find("{")
+            while at >= 0:
+                try:
+                    body, end = _block(text, at)
+                except LangSyntaxError:
+                    body, end = text[at + 1 :], len(text)
+                yield from _targets(body)
+                at = text.find("{", end)
+            continue
+        try:
+            toks = tokenize(text)
+        except LangSyntaxError:
+            head = _TARGET.match(text)
+            if head:
+                yield "values" if head[1] else "states", head[1] or head[2]
+            continue
+        if not toks:
+            continue
+        for k, t in enumerate(toks):
+            if t.kind == "ident" and t.text == "measure":
+                ket = next((x for x in toks[k + 1 : k + 3] if x.kind == "ket"), None)
+                if ket is not None:
+                    yield "states", ket.text.strip()
+        if word == "var":
+            depth = 0
+            for a, t in itertools.pairwise(toks):
+                depth += (a.text in ("(", "[", "{")) - (a.text in (")", "]", "}"))
+                if depth == 0 and (a is toks[0] or a.text == ",") and t.kind == "ident":
+                    yield "values", t.text
+        elif word in _DEFINERS and len(toks) > 1:
+            yield _DEFINERS[word], toks[1].text
+        elif len(toks) > 1 and toks[0].kind in ("ket", "bra") and toks[1].text == "=":
+            yield "states", toks[0].text.strip()
+        elif len(toks) > 1 and word not in _STATEMENTS and toks[-1].kind == "ket":
+            yield "states", toks[-1].text.strip()
 
 
 def _code(source: str) -> str:
@@ -1034,18 +1138,18 @@ class Interpreter:
         self.rng = np.random.default_rng(seed)
         self.args = tuple(args)
         self.assumptions: list[sympy.Basic] = []
-        self.values: dict[str, object] = {}
+        self.values: _Table = _Table()
         self.sugar: list[tuple[str, sympy.Expr]] = []
-        self.funcs: dict[str, type] = {}
-        self.ops: dict[str, P.Operator] = {"I": P.Identity()}
-        self.channels: dict[str, O.AnyChannel] = {}
+        self.funcs: _Table = _Table()
+        self.ops: _Table = _Table({"I": P.Identity()})
+        self.channels: _Table = _Table()
         self.channel_nodes: dict[str, object] = {}
         self.alias_nodes: dict[str, object] = {}
         """Each gate named by an operator expression: that expression's tree."""
         """Each channel's defining syntax tree, for certificates."""
         self.slots: dict[str, list[tuple[str, str | None]]] = {}
-        self.states: dict[str, P.State | P.Mixed] = {}
-        self.lists: dict[str, list[tuple[D.Label | None, object]]] = {}
+        self.states: _Table = _Table()
+        self.lists: _Table = _Table()
         self.list_nodes: dict[str, list[object]] = {}
         self.trees: dict[str, LL.GateTree] = {}
         """Each gate's pattern, body syntax tree and source, for certificates."""
@@ -1061,6 +1165,8 @@ class Interpreter:
         """Whether every shown value and every assertion is certified."""
         self.var_trees: dict[str, tuple[object, int, dict[str, object]]] = {}
         """Each variable's defining syntax tree, log position and variables, for certificates."""
+        self.refused: dict[str, object] = {}
+        """Each refusal printed under ``certify_all``: the value refused."""
         self.asserts = 0
         self.cert_names: dict[str, int] = {}
         self.measured: list[tuple[str, P.Distribution, int]] = []
@@ -1089,6 +1195,34 @@ class Interpreter:
             self.parts = self._out[start:]
             del self._out[start:]
         return list(self.parts)
+
+    def _lose(self, source: str, word: str) -> None:
+        """Leaves every name ``source`` may update without a value, after a failure of the
+        ``word`` block it belongs to."""
+        for table, name in _targets(source):
+            entries = getattr(self, table)
+            if not _IDENT.fullmatch(name) or name in _RESERVED or name in self.builtins:
+                continue
+            if entries.lost(name) or (table == "states" and name not in entries):
+                continue
+            shown = f"|{name}>" if table == "states" else name
+            entries[name] = Lost(
+                f"{shown} has no value: the {word} block that updates it failed; assign it again"
+            )
+            if table == "values":
+                self._forget(name)
+
+    def _run_branch(self, source: str) -> None:
+        """Runs the block of an if; on a failure the names updated from the failing statement
+        on lose their values."""
+        stmts = [x.strip() for x in _split_statements(source) if x.strip()]
+        for k, stmt in enumerate(stmts):
+            try:
+                self._run(stmt)
+            except BaseException:
+                own = stmt.split(None, 1)[0] in _BLOCK_WORDS
+                self._lose("\n".join(stmts[k + own :]), "if")
+                raise
 
     def _run(self, source: str) -> None:
         for stmt in _split_statements(source):
@@ -1186,7 +1320,12 @@ class Interpreter:
     def _statement(self, text: str, builtin: bool = False) -> str:
         word = text.split(None, 1)[0]
         if word in ("for", "while", "if"):
-            out: str = getattr(self, f"_stmt_{word}")(text)
+            try:
+                out: str = getattr(self, f"_stmt_{word}")(text)
+            except BaseException:
+                if word != "if":
+                    self._lose(text, word)
+                raise
             self.last = None
             return out
         if _ELSE.match(word):
@@ -1324,7 +1463,11 @@ class Interpreter:
         for k in range(int(lo), int(hi) + 1):
             self._forget(var.text)
             self.values[var.text] = sympy.Integer(k)
-            self._run(body)
+            try:
+                self._run(body)
+            except BaseException:
+                self._lose(f"var {var.text}", "for")
+                raise
         return ""
 
     def _stmt_while(self, text: str) -> str:
@@ -1337,29 +1480,39 @@ class Interpreter:
         return ""
 
     def _stmt_if(self, text: str) -> str:
+        try:
+            chosen = self._branch(text)
+        except BaseException:
+            self._lose(text, "if")
+            raise
+        self._run_branch(chosen)
+        return ""
+
+    def _branch(self, text: str) -> str:
+        """The block an if statement runs; empty when no condition holds."""
         header, body, rest = self._header(text, "if")
         if self._truth(self._condition(header, "if condition"), "if condition"):
-            self._run(body)
-            return ""
+            return body
         if not rest:
             return ""
         if not rest.startswith("else"):
             raise LangSyntaxError(f"unexpected {rest!r} after the if block")
         rest = rest[4:].strip()
         if rest.startswith("if"):
-            return self._stmt_if(rest)
+            return self._branch(rest)
         if not rest.startswith("{"):
             raise LangSyntaxError("else needs a { block } or another if")
         inner, end = _block(rest, 0)
         if rest[end:].strip():
             raise LangSyntaxError(f"unexpected {rest[end:].strip()!r} after the else block")
-        self._run(inner)
-        return ""
+        return inner
 
     def _fold_loop(self, var: str, lo: sympy.Expr, hi: sympy.Expr, body: str) -> None:
-        """A loop over a symbolic range: each ``|s> = ...`` step is run once with the loop
-        variable symbolic on a probe basis state, then folded over the range."""
+        """A loop over a symbolic range: the ``|s> = ...`` steps of each state are run in order
+        once, with the loop variable symbolic, on a probe basis state, then folded over the
+        range together."""
         j = sympy.Symbol(var, integer=True, nonnegative=True)
+        steps: dict[str, list[list[Tok]]] = {}
         for stmt in _split_statements(body):
             text = stmt.strip()
             if not text:
@@ -1372,60 +1525,84 @@ class Interpreter:
             name = toks[0].text.strip()
             if name not in self.states:
                 raise LangTypeError(f"|{name}> is not defined")
-            cur = self.states[name]
-            if isinstance(cur, P.Mixed):
+            if isinstance(self.states[name], P.Mixed):
                 raise LangError(
                     f"a loop over the symbolic range {lo}..={hi} cannot update the density "
                     f"matrix |{name}>"
                 )
-            step, probes = self._loop_step(name, cur, toks, var, j)
+            steps.setdefault(name, []).append(toks)
+        folded = {}
+        for name, updates in steps.items():
+            cur = self.states[name]
+            others = [q for q in steps if q != name]
+            step, probes = self._loop_step(name, cur, updates, var, j, others)
             if (
                 isinstance(step, P.State)
                 and len(step.widths) == 1 < len(cur.widths)
                 and cur.uniform_dim() is not None
             ):
                 cur = P.merge(cur, 0, len(cur.widths))
-                step, probes = self._loop_step(name, cur, toks, var, j)
+                step, probes = self._loop_step(name, cur, updates, var, j, others)
             if not isinstance(step, P.State):
                 raise LangTypeError(f"|{name}> must be assigned a state")
             try:
-                self.states[name] = P.simplify(P.fold(cur, step, probes, j, lo, hi))
-                self._record_loop(name, toks, var, j, lo, hi, cur, step, probes)
+                folded[name] = P.simplify(P.fold(cur, step, probes, j, lo, hi)), cur, step, probes
             except P.PathSumError as exc:
                 raise LangError(f"cannot run the loop symbolically: {exc}") from exc
+        for name, (value, cur, step, probes) in folded.items():
+            self.states[name] = value
+            self._record_loop(name, steps[name], var, j, lo, hi, cur, step, probes)
 
     def _loop_step(
-        self, name: str, cur: P.State, toks: list[Tok], var: str, j: sympy.Symbol
+        self,
+        name: str,
+        cur: P.State,
+        updates: list[list[Tok]],
+        var: str,
+        j: sympy.Symbol,
+        others: Sequence[str],
     ) -> tuple[object, list[sympy.Dummy]]:
-        """The loop body's value with |name> a basis ket of probes in the registers of
-        ``cur`` and the loop variable ``j``, and the probes."""
+        """The value of |name> after its ``updates`` in the loop body, from a basis ket of
+        probes in the registers of ``cur`` with the loop variable ``j``, and the probes; the
+        ``others`` are unreadable."""
         probes = [
             sympy.Dummy(f"u{k}", integer=True, nonnegative=True) for k in range(len(cur.widths))
         ]
-        saved = self.values.get(var)
+        saved = dict(self.values), dict(self.states)
         self.values[var] = j
-        before = self.states[name]
         self.states[name] = P.basis_kets(probes, cur.widths, cur.dims)
+        for q in others:
+            self.states[q] = Lost(
+                f"cannot run the loop symbolically: |{name}> depends on |{q}>, which the loop "
+                "also updates"
+            )
         ranges = {
             u: (sympy.S.Zero, d**w - 1)
             for u, w, d in zip(probes, cur.widths, cur.dims, strict=True)
             if w is not None and d is not None
         }
+        step: object = None
         try:
             with P.ranged(ranges):
-                step = self._eval(self._parser(toks[2:]).expr(), Ctx())
+                for k, toks in enumerate(updates):
+                    p = self._parser(toks[2:])
+                    step = self._eval(p.expr(), Ctx())
+                    if not p.done():
+                        raise LangSyntaxError(f"unexpected {p.peek().text!r}")  # type: ignore[union-attr]
+                    if k + 1 < len(updates):
+                        if not isinstance(step, P.State) or step.bra:
+                            raise LangTypeError(f"|{name}> must be assigned a state")
+                        self.states[name] = P.simplify(_flex(step, ()))
         finally:
-            self.states[name] = before
-            if saved is None:
-                self.values.pop(var, None)
-            else:
-                self.values[var] = saved
+            for table, kept in zip((self.values, self.states), saved, strict=True):
+                table.clear()
+                table.update(kept)
         return step, probes
 
     def _record_loop(
         self,
         name: str,
-        toks: list[Tok],
+        updates: list[list[Tok]],
         var: str,
         j: sympy.Symbol,
         lo: sympy.Expr,
@@ -1438,10 +1615,12 @@ class Interpreter:
         closed form after the iterations before ``j``."""
 
         def invariant() -> P.State:
-            return P.simplify(P.fold(cur, step, probes, j, lo, j - 1))
+            return P.simplify(P.fold(cur, step, probes, j, lo, j - 1, inner=True))
 
-        body = self._parser(toks[2:]).expr()
-        values = dict(self.values)
+        body = self._parser(updates[0][2:]).expr()
+        for toks in updates[1:]:
+            body = _plug(self._parser(toks[2:]).expr(), name, body)
+        values = self.values.live()
         values[var] = j
         self.log.append(
             LL.Event(
@@ -1452,16 +1631,33 @@ class Interpreter:
     def _record(
         self, kind: str, name: str, nodes: tuple[object, ...], value: object, why: str = ""
     ) -> None:
-        self.log.append(LL.Event(kind, name, nodes, why or self._text, value, dict(self.values)))
+        self.log.append(LL.Event(kind, name, nodes, why or self._text, value, self.values.live()))
 
     def _stmt_certify(self, toks: list[Tok], text: str, builtin: bool) -> str:
         names = [t.text for t in toks[1:] if t.text != ","]
         if not names or any(not _IDENT.fullmatch(n) for n in names):
             raise LangSyntaxError("usage: certify NAME[, NAME...]")
-        return "\n".join(self.certify(n) for n in names)
+        lines = []
+        for n in names:
+            try:
+                lines.append(self.certify(n))
+            except LangError as exc:
+                if self.certify_all and self._refused_before(n, str(exc)):
+                    raise LangRepeated(str(exc)) from exc
+                raise
+        return "\n".join(lines)
+
+    def _refused_before(self, name: str, message: str) -> bool:
+        """Records the refusal ``message`` of the value of ``name``; whether it already was."""
+        table = self.states if name in self.states else self.values
+        value = table.get(name)
+        if message in self.refused and self.refused[message] == value:
+            return True
+        self.refused[message] = value
+        return False
 
     def _certifier(self) -> LL.Certifier:
-        funcs: dict[str, Callable[..., sympy.Expr]] = {**_FUNCS, **self.funcs, "xor": P.xor}
+        funcs: dict[str, Callable[..., sympy.Expr]] = {**_FUNCS, **self.funcs.live(), "xor": P.xor}
         cert = LL.Certifier(
             self.trees, self.log, lambda t: self._parser(tokenize(t)).expr(), self.script, funcs
         )
@@ -1617,7 +1813,7 @@ class Interpreter:
             cert = self._certifier()
             try:
                 lean = cert.certify_assert(
-                    label, node.left, node.right, len(self.log), dict(self.values), source
+                    label, node.left, node.right, len(self.log), self.values.live(), source
                 )
             except LL.CertifyError as exc:
                 raise LangError(f"assertion not certified: cannot certify {source}: {exc}") from exc
@@ -1629,16 +1825,20 @@ class Interpreter:
             raise LangSyntaxError(f"{name!r} is not a name")
         if name in _RESERVED:
             raise LangSyntaxError(f"{name!r} is reserved")
-        tables: dict[str, Mapping[str, object]] = {
+        tables: dict[str, _Table] = {
             "var": self.values,
             "func": self.funcs,
             "op": self.ops,
             "state": self.states,
             "list": self.lists,
         }
+        if any(k != kind and table.lost(name) for k, table in tables.items()):
+            for table in tables.values():
+                if table.lost(name):
+                    del table[name]
         nouns = {"var": "a variable", "func": "a function", "op": "a gate", "state": "a state"}
         for k, table in tables.items():
-            if k != kind and name in table:
+            if k != kind and name in table and not table.lost(name):
                 raise LangTypeError(f"{name!r} is already {nouns.get(k, 'a ' + k)}")
         if kind == "op" and name in getattr(self, "builtins", ()):
             raise LangTypeError(f"{name!r} is a built-in operator")
@@ -1674,13 +1874,15 @@ class Interpreter:
         self.sugar = [(n, v) for n, v in self.sugar if n != name]
 
     def _define(self, name: str, node: object) -> None:
-        self.var_trees[name] = (node, len(self.log), dict(self.values))
+        tree = (node, len(self.log), self.values.live())
         raw = self._eval(node, Ctx())
         if isinstance(raw, P.Distribution):
             self._forget(name)
+            self.var_trees[name] = tree
             self.values[name] = raw
             return
         value = self._scalar(raw, f"var {name}")
+        self.var_trees[name] = tree
         self._forget(name)
         self.values[name] = value
         if value.free_symbols and not value.is_Symbol:
@@ -2048,7 +2250,9 @@ class Interpreter:
                 else:
                     lines.append(self.certify(name))
             except LangError as exc:
-                lines.append(f"lean: {exc}")
+                known = name in self.states or name in self.var_trees
+                if not (known and self._refused_before(name, str(exc))):
+                    lines.append(f"lean: {exc}")
         return "\n".join(lines)
 
     def _certify_expr(self, node: object, source: str) -> str:
@@ -2063,19 +2267,21 @@ class Interpreter:
                 value = self._expanded(value) or value
                 act = self._action(value)
                 try:
-                    src = cert.certify_op(source, node, dict(self.values), value)
+                    src = cert.certify_op(source, node, self.values.live(), value)
                 except LL.CertifyError:
                     if act is None:
                         raise
-                    src = cert.certify_action(source, node, dict(self.values), act.probe, act.image)
+                    src = cert.certify_action(
+                        source, node, self.values.live(), act.probe, act.image
+                    )
             elif isinstance(value, sympy.Basic):
                 src = cert.certify_scalar(
-                    f"show {source}", node, len(self.log), dict(self.values), value
+                    f"show {source}", node, len(self.log), self.values.live(), value
                 )
             elif isinstance(value, P.Distribution):
                 src = self._certify_dist_expr(cert, node, source, value)
             elif isinstance(value, P.Mixed) and _dens_tree(node, self.channels):
-                src = cert.certify_density(source, node, dict(self.values), value)
+                src = cert.certify_density(source, node, self.values.live(), value)
             elif not isinstance(value, P.State) or isinstance(value, P.Mixed):
                 raise LL.CertifyError(f"{source} is not a state or a scalar variable")
             elif isinstance(node, Call) and node.name == "normalise" and len(node.args) == 1:
@@ -2083,9 +2289,9 @@ class Interpreter:
                 if not isinstance(arg, P.State) or isinstance(arg, P.Mixed) or arg.bra:
                     raise LL.CertifyError("normalise of a bra or a density matrix")
                 norm = P.tidy(sympy.sqrt(P.inner(P.dagger(arg), arg)))
-                src = cert.certify_norm(source, node, dict(self.values), value, norm)
+                src = cert.certify_norm(source, node, self.values.live(), value, norm)
             else:
-                src = cert.certify_expr(source, node, dict(self.values), value)
+                src = cert.certify_expr(source, node, self.values.live(), value)
         except LL.CertifyError as exc:
             raise LangError(f"cannot certify {source}: {exc}") from exc
         return self._write_cert(cert.script, f"show {source}", src)
@@ -2893,7 +3099,7 @@ class Interpreter:
         slots: Sequence[tuple[str, str | None]]
         if isinstance(op, _MatrixGate) and op.slots is not None:
             slots = op.slots
-        elif known is None or self.ops.get(root.name) is not root:
+        elif known is None or self.ops.lost(root.name) or self.ops.get(root.name) is not root:
             slots = [("", None)] * op.arity
         else:
             slots = known

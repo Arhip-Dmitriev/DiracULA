@@ -356,7 +356,7 @@ class Program:
         if not isinstance(state, Value) or not isinstance(state.value, (P.State, P.Mixed)):
             raise L.LangTypeError("measure takes a state")
         name = state.name
-        if name is None or self._interp.states.get(name) is not state.value:
+        if name is None or self._interp.states.live().get(name) is not state.value:
             self._count += 1
             name = f"_m{self._count}"
             self._state(name, state, bra=False)
@@ -394,5 +394,5 @@ class Program:
     def names(self) -> Iterable[str]:
         """Every user-defined name."""
         interp = self._interp
-        own = set(interp.states) | set(interp.values) | set(interp.funcs) | set(interp.lists)
-        return sorted(own | (set(interp.ops) - interp.builtins))
+        tables = interp.states, interp.values, interp.funcs, interp.lists, interp.ops
+        return sorted(set().union(*(t.live() for t in tables)) - interp.builtins)

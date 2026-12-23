@@ -146,6 +146,21 @@ var r = <p|q>"""
 
         agrees(source, overlap, grid(n=range(1, 4)))
 
+    def test_nested_residues(self) -> None:
+        source = """var n
+var w
+assume w < 2^(n+1)
+|p> = sum(x in 0..2^(n+1)){ (-1)^dot(x,5) |2^(n+1)-1-x>_(2^(n+1)) }
+|q> = sum(x in 0..2^(n+1)){ (-1)^x |(x+w) % (2^(n+1))>_(2^(n+1)) }
+var r = <q|p>"""
+
+        def overlap(n: int, w: int) -> int:
+            size = 2 ** (n + 1)
+            p = {size - 1 - x: (-1) ** dot(x, 5) for x in range(size)}
+            return sum((-1) ** x * p[(x + w) % size] for x in range(size))
+
+        agrees(source, overlap, grid(n=(0, 1), w=(0, 1)) + grid(n=(2,), w=(3, 7)))
+
     @pytest.mark.parametrize("weight", ["(x%4)^2", "dot(x,3)^2", "floor(x/2)^2", "bit(x,1)^2"])
     def test_powers_of_functions_in_latex(self, weight: str) -> None:
         interp = Interpreter(style="latex")

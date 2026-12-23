@@ -15,9 +15,9 @@
 
 ``Mod.eval`` on an integer product with a ``Mod`` factor: ``Mod(b, m)`` with q | m becomes b,
 integer coefficients reduce mod q, anything else stays unevaluated; other inputs go to sympy's
-own ``eval``. ``powsimp`` gets ``exp`` exponents expanded into sums, retries an input it
-asserts on with powers of ``I`` written as exponentials, and returns the input unchanged if that
-fails too.
+own ``eval``, whose nested calls stop at a fixed depth. ``powsimp`` gets ``exp`` exponents
+expanded into sums, retries an input it asserts on with powers of ``I`` written as exponentials,
+and returns the input unchanged if that fails too.
 """
 
 from __future__ import annotations
@@ -28,6 +28,8 @@ import sympy  # type: ignore[import-untyped]  # sympy ships no py.typed marker
 
 _ORIGINAL = sympy.Mod.eval.__func__
 _POWSIMP = sympy.powsimp
+_NESTED: list[None] = []
+_DEPTH = 24
 
 
 def _i_as_exp(expr: sympy.Basic) -> sympy.Basic:
@@ -69,6 +71,17 @@ def _divides(q: sympy.Expr, m: sympy.Expr) -> bool:
     return bool(q == m)
 
 
+def _original(cls: type, p: sympy.Expr, q: sympy.Expr) -> sympy.Expr | None:
+    """sympy's own ``eval``; None once its nested calls pass ``_DEPTH``."""
+    if len(_NESTED) >= _DEPTH:
+        return None
+    _NESTED.append(None)
+    try:
+        return _ORIGINAL(cls, p, q)
+    finally:
+        _NESTED.pop()
+
+
 def _eval(cls: type, p: sympy.Expr, q: sympy.Expr) -> sympy.Expr | None:
     if not (
         isinstance(p, sympy.Mul)
@@ -77,7 +90,7 @@ def _eval(cls: type, p: sympy.Expr, q: sympy.Expr) -> sympy.Expr | None:
         and any(isinstance(a, sympy.Mod) for a in p.args)
         and all(a.is_integer for a in p.args)
     ):
-        return _ORIGINAL(cls, p, q)
+        return _original(cls, p, q)
     args = []
     for a in p.args:
         if isinstance(a, sympy.Mod) and _divides(q, a.args[1]):

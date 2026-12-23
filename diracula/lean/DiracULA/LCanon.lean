@@ -3417,13 +3417,90 @@ theorem canonA_ok (V : LV) (hρ : V.ρ.OK) (fl : List ℕ) (hfl : FloorOK fl V.�
     rw [CMon.den_mul V.ρ hρ, ← canonF_some V.ρ hρ fl hfl _ _ k ds ps hk]
     ring
 
-/-- A term with its powers merged by `apsCanon`. -/
-def tCanonAps (t : ATm) : ATm := ⟨t.c, t.sums, t.ats, t.dels, t.phs, apsCanon t.aps⟩
+/-- The exponents `ss` with those of the symbols of the monomial `es` set to 0. -/
+def unitSq : List ℕ → List ℤ → List ℤ
+  | e :: es, s :: ss => (if e = 0 then s else 0) :: unitSq es ss
+  | _, ss => ss
+
+theorem zpw_unitSq (dv : ℕ → ℕ) (es : List ℕ) : ∀ (ss : List ℤ) (k : ℕ), npow dv k es = 1 →
+    zpw (rtv dv) k (unitSq es ss) = zpw (rtv dv) k ss := by
+  induction es with
+  | nil => intro ss k _; cases ss <;> rfl
+  | cons e es ih =>
+    intro ss k h
+    cases ss with
+    | nil => rfl
+    | cons s ss =>
+      simp only [npow] at h
+      obtain ⟨h1, h2⟩ := mul_eq_one.1 h
+      simp only [unitSq, zpw]
+      rw [ih ss (k + 1) h2]
+      split_ifs with he
+      · rfl
+      · have hd : dv k = 1 := by
+          rcases Nat.pow_eq_one.1 h1 with h' | h'
+          · exact h'
+          · exact absurd h' he
+        have hr : rtv dv k = 1 := by simp [rtv, hd, rt]
+        rw [hr]; simp
+
+/-- The coefficient `c` under a delta `f`: the symbols of `D` read as 1 when `f = [D ∣ ±1]`. -/
+def unitC (f : Fac) (c : CMon) : CMon :=
+  match ipConst f.2 with
+  | some a => if a = 1 ∨ a = -1 then { c with sq := ztrim (unitSq f.1.e c.sq) } else c
+  | none => c
+
+theorem unitC_den (ρ : Val) (f : Fac) (c : CMon) :
+    (∀ E, delV ρ.dv E f = 0) ∨ (unitC f c).den ρ = c.den ρ := by
+  unfold unitC
+  split
+  · next a ha =>
+    split_ifs with h1
+    · by_cases hD : ((f.1.den ρ.dv : ℕ) : ℤ) ∣ a
+      · right
+        have hu : f.1.den ρ.dv = 1 := by
+          have h2 : a.natAbs = 1 := by rcases h1 with rfl | rfl <;> rfl
+          have h3 := Int.natCast_dvd.1 hD
+          rw [h2] at h3
+          exact Nat.dvd_one.1 h3
+        have hn : npow ρ.dv 0 f.1.e = 1 := by
+          unfold DMon.den at hu
+          exact (mul_eq_one.1 hu).2
+        simp only [CMon.den, zpw_ztrim, zpw_unitSq ρ.dv f.1.e c.sq 0 hn]
+      · left
+        intro E
+        unfold delV
+        rw [ipConst_spec f.2 a ha E, if_neg hD]
+    · exact Or.inr rfl
+  · exact Or.inr rfl
+
+/-- The coefficient under every delta. -/
+def unitCs (ds : List Fac) (c : CMon) : CMon := ds.foldr unitC c
+
+theorem unitCs_den (ρ : Val) (c : CMon) (ds : List Fac) :
+    (∀ E, (ds.map (delV ρ.dv E)).prod = 0) ∨ (unitCs ds c).den ρ = c.den ρ := by
+  induction ds with
+  | nil => exact Or.inr rfl
+  | cons f ds ih =>
+    simp only [List.map_cons, List.prod_cons]
+    rcases ih with h | h
+    · left; intro E; rw [h E, mul_zero]
+    · rcases unitC_den ρ f (unitCs ds c) with h' | h'
+      · left; intro E; rw [h' E, zero_mul]
+      · right; exact h'.trans h
+
+/-- A term with its powers merged by `apsCanon` and its coefficient read under its deltas. -/
+def tCanonAps (t : ATm) : ATm :=
+  ⟨unitCs t.dels t.c, t.sums, t.ats, t.dels, t.phs, apsCanon t.aps⟩
 
 theorem tCanonAps_den (V : LV) (hρ : V.ρ.OK) (t : ATm) (ν : ℕ → ℤ) :
     (tCanonAps t).den V ν = t.den V ν := by
-  unfold ATm.den abody tCanonAps
-  simp only [apsV_canon V hρ]
+  rcases unitCs_den V.ρ t.c t.dels with h | h
+  · rw [den_zero_of_pw V t (fun μ => by unfold abody bodyOf; rw [h, zero_mul, zero_mul]) ν,
+      den_zero_of_pw V (tCanonAps t) (fun μ => by
+        unfold abody bodyOf tCanonAps; simp only; rw [h, zero_mul, zero_mul]) ν]
+  · unfold ATm.den abody tCanonAps
+    simp only [apsV_canon V hρ, h]
 
 /-- Eliminations and canonicalisation, alternated `r` times, the powers merged after each. -/
 def normA (fl : List ℕ) (PW : List (DMon × DMon)) : ℕ → ATm → Option ATm

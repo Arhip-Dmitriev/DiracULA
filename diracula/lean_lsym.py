@@ -552,7 +552,9 @@ def elim_lin_c(
     ):
         return None
     rest = tuple(f for f in ps if not Y.fac_has(x, f))
-    return Y.rt_d(dd, 2), ats, ds + ((dd, Y.ip_c(Y._emod(a, d[0]))),), rest + ((d, r),)
+    if Y._emod(a, d[0]) == 0:
+        return Y.rt_d(dd, 2), ats, ds + ((dd, Y.ip_c(0)),), rest + ((d, r),)
+    return Y.of_q(1), ats, ds + ((dd, Y.ip_c(1)),), rest + ((d, r),)
 
 
 def a_elim_step(pw: Sequence[tuple[Y.DMon, Y.DMon]], t: ATm) -> ATm | None:
@@ -1716,8 +1718,18 @@ def _norm_a(
         t2 = canon_a(fl, pw, a_elim_all(pw, len(t[1]) + 1, t))
         if t2 is None:
             return None
-        t = aps_canon(t2)
+        t = aps_canon((unit_c1(t2), *t2[1:]))
     return t
+
+
+def unit_c1(t: ATm) -> Y.CMon:
+    """``unitCs``."""
+    c = t[0]
+    for d, p in reversed(t[3]):
+        if Y.ip_const(p) in (1, -1):
+            sq = tuple(0 if i < len(d[1]) and d[1][i] else s for i, s in enumerate(c[2]))
+            c = (c[0], c[1], Y.trim(sq), *c[3:])
+    return c
 
 
 def a_shape(t: ATm) -> ATm:

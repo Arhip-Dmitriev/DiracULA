@@ -536,8 +536,24 @@ theorem sum_om_pow (d k : ℕ) (hd : 2 ≤ d) (A B : ℤ) :
     · rw [if_pos h, if_pos (hiff.2 h)]; push_cast; ring
     · rw [if_neg h, if_neg (fun h' => h (hiff.1 h'))]; ring
 
+/-- `Σ_{j<d^k} ω_d^(A j) = [d^k = 1]` for `d ∤ A`. -/
+theorem sum_om_pow_ne (d k : ℕ) (hd : 2 ≤ d) (A B : ℤ) (hA : A % d ≠ 0) :
+    ∑ j ∈ range (d ^ k), om d ^ ((j : ℤ) * A + B) =
+      om d ^ B * (if (((d ^ k : ℕ) : ℤ) ∣ 1) then 1 else 0) := by
+  rcases k with _ | m
+  · simp
+  · rw [sum_om_pow d (m + 1) hd]
+    have h2 : (d : ℤ) ≤ ((d ^ (m + 1) : ℕ) : ℤ) := by
+      exact_mod_cast Nat.le_self_pow (Nat.succ_ne_zero m) d
+    have h0 : 0 ≤ A % d := Int.emod_nonneg A (by omega)
+    have h1 : A % d < d := Int.emod_lt_of_pos A (by omega)
+    rw [if_neg fun h => hA (Int.eq_zero_of_dvd_of_nonneg_of_lt h0 (by omega) h),
+      if_neg fun h => by have := Int.le_of_dvd one_pos h; omega]
+    ring
+
 /-- `x` read only through roots of unity of a constant order `d`, `x` below `D = d^k`, linearly
-with a constant coefficient `A`: `Σ_x ω_d^(A x + R) = D [D ∣ A mod d] ω_d^R`. -/
+with a constant coefficient `A`: `Σ_x ω_d^(A x + R) = D ω_d^R` when `d ∣ A`, else
+`[D ∣ 1] ω_d^R`. -/
 def elimLinC (PW : List (DMon × DMon)) (x : ℕ) (D : DMon) (ats : List Atom) (ds ps : List Fac) :
     Option AElim :=
   match ps.filter (facHas x) with
@@ -550,8 +566,11 @@ def elimLinC (PW : List (DMon × DMon)) (x : ℕ) (D : DMon) (ats : List Atom) (
         if (f0.1, D) ∈ PW ∧ f0.1.isConst = true ∧ f0.1.c ≠ 0 ∧
             (ps.filter (facHas x)).all (fun f => f.1 == f0.1) = true ∧
             (argVs ats ++ ids ats).contains x = false ∧ ds.all (fun f => !facHas x f) = true then
-          some ⟨CMon.rtD D 2, ats, ds ++ [(D, ipC (A % (f0.1.c : ℤ)))],
-            ps.filter (fun f => !facHas x f) ++ [(f0.1, R)]⟩
+          some (if A % (f0.1.c : ℤ) = 0 then
+            ⟨CMon.rtD D 2, ats, ds ++ [(D, ipC 0)],
+              ps.filter (fun f => !facHas x f) ++ [(f0.1, R)]⟩
+            else ⟨CMon.ofQ 1, ats, ds ++ [(D, ipC 1)],
+              ps.filter (fun f => !facHas x f) ++ [(f0.1, R)]⟩)
         else none
       | none => none
     | none => none
@@ -567,7 +586,7 @@ theorem elimLinC_ok (V : LV) (hρ : V.ρ.OK) (PW : List (DMon × DMon)) (hPW : P
     · next Ap R hlin =>
       split at h
       · next A hA =>
-        split_ifs at h with hc
+        obtain ⟨hc, h⟩ := Option.ite_none_right_eq_some.1 h
         simp only [Option.some.injEq] at h
         subst h
         obtain ⟨hpw, hcon, hc0, hall, hx, hds⟩ := hc
@@ -605,14 +624,22 @@ theorem elimLinC_ok (V : LV) (hρ : V.ρ.OK) (PW : List (DMon × DMon)) (hPW : P
               simp only [List.mem_filter, Bool.not_eq_true'] at hf
               unfold phV; rw [ipDen_upd_of _ _ _ _ hf.2])
           rw [e1, e2, mul_comm (A : ℤ) _]; ring
-        rw [Finset.sum_congr rfl fun j _ => hterm j, ← Finset.mul_sum, hk', sum_om_pow _ _ hd2',
-          rtD_two V.ρ D hDc]
-        simp only [bodyOf, List.map_append, List.map_cons, List.map_nil, List.prod_append,
-          List.prod_cons, List.prod_nil, mul_one]
-        unfold delV phV
-        rw [ipDen_C, hk', hdden]
-        push_cast
-        ring
+        rw [Finset.sum_congr rfl fun j _ => hterm j, ← Finset.mul_sum, hk']
+        by_cases h0 : A % (d.c : ℤ) = 0
+        · rw [if_pos h0, sum_om_pow _ _ hd2', h0, rtD_two V.ρ D hDc]
+          simp only [bodyOf, List.map_append, List.map_cons, List.map_nil, List.prod_append,
+            List.prod_cons, List.prod_nil, mul_one]
+          unfold delV phV
+          rw [ipDen_C, hk', hdden]
+          push_cast
+          ring
+        · rw [if_neg h0, sum_om_pow_ne _ _ hd2' _ _ h0, ofQ_den]
+          simp only [bodyOf, List.map_append, List.map_cons, List.map_nil, List.prod_append,
+            List.prod_cons, List.prod_nil, mul_one]
+          unfold delV phV
+          rw [ipDen_C, hk', hdden]
+          push_cast
+          ring
       · simp at h
     · simp at h
 

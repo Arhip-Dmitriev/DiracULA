@@ -16,6 +16,7 @@ power of 2), against sums written out in Python."""
 
 from __future__ import annotations
 
+import cmath
 from collections.abc import Callable
 
 import pytest
@@ -126,6 +127,25 @@ class TestConjugate:
 
 
 class TestUnclosedForms:
+    def test_phase_oracle_beside_a_fourier_kernel(self) -> None:
+        source = """var n
+assume n >= 1
+|p> = |+> @ (H^@n |0>^@n)
+gate G = |x>|y> -> e^(2*pi*i*x*y/2^n) |x>|y xor bit(x,0)>
+|q> = G |p>
+show(tr(|q>, 1))
+var r = <p|q>"""
+
+        def overlap(n: int) -> complex:
+            size = 2**n
+            return sum(
+                cmath.exp(2j * cmath.pi * x * y / size) / (2 * size)
+                for x in range(2)
+                for y in range(size)
+            )
+
+        agrees(source, overlap, grid(n=range(1, 4)))
+
     @pytest.mark.parametrize("weight", ["(x%4)^2", "dot(x,3)^2", "floor(x/2)^2", "bit(x,1)^2"])
     def test_powers_of_functions_in_latex(self, weight: str) -> None:
         interp = Interpreter(style="latex")

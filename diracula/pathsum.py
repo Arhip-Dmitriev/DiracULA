@@ -2232,10 +2232,7 @@ def _solve_xor_delta(f: sympy.KroneckerDelta, bound: Sequence[Bound]) -> dict[Ex
         rest = leaves[:k] + leaves[k + 1 :]
         if any(u in r.free_symbols for r in rest):
             continue
-        if all(
-            (r.is_Integer and 0 <= r <= b.hi) or _inside(r, b, bound) or _in_known_range(r, b)
-            for r in rest
-        ):
+        if all(_fits_below(r, top, bound) for r in rest):
             return {u: _xor_of(rest)}
     return None
 
@@ -4034,6 +4031,13 @@ def _residue_delta(x: sympy.KroneckerDelta) -> Expr | None:
 def _cancel_delta(x: sympy.KroneckerDelta) -> Expr | None:
     """``[a = b]`` with the additive parts common to a and b removed, and both sides negated
     when every remaining part leads with a minus; None when nothing changes."""
+    if all(isinstance(e, xor) for e in x.args):
+        left, right = (_xor_leaves(e) for e in x.args)
+        if set(left) & set(right):
+            return sympy.KroneckerDelta(
+                _xor_of([v for v in left if v not in right]),
+                _xor_of([v for v in right if v not in left]),
+            )
     left = list(sympy.Add.make_args(expand(x.args[0])))
     right = list(sympy.Add.make_args(expand(x.args[1])))
     common = [p for p in left if p in right and p != 0]

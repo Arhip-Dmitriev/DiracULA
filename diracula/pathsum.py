@@ -6070,7 +6070,7 @@ def fold(
                 for f in plan.outside:
                     kets[k] = _xor_masks(kets[k], _flipped(f, term.kets, bits, lo, hi))
         for k, (g, modulus, guarded) in updates.items():
-            below = _below(term.kets[k], modulus)
+            below = _below(term.kets[k], modulus) or _no_less(modulus, cur.levels(k))
             if not (below or guarded):
                 raise PathSumError(f"register {k} is not known to start below {modulus}")
             product = _product_mod(g.xreplace(fixed), j, lo, hi, modulus)

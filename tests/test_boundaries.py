@@ -168,6 +168,20 @@ var r = <q|p>"""
         )
         assert out == "|z>_(2*n) = 0 |0>_(2*n)"
 
+    def test_loop_on_a_full_register(self) -> None:
+        source = """var n
+|q> = (H^@n |0>^@n) @ |1>
+gate M = |x>|y> -> |x*3 % 2^n>|y>
+for j in 0..n { |q> = M |q> }
+|w> = sum(x in 0..2^n){ (-1)^dot(x,1) |x> @ |1> }
+var r = <w|q>"""
+
+        def overlap(n: int) -> complex:
+            size = 2**n
+            return sum((-1) ** dot(x * 3**n % size, 1) for x in range(size)) / size**0.5
+
+        agrees(source, overlap, grid(n=range(4)))
+
     @pytest.mark.parametrize("weight", ["(x%4)^2", "dot(x,3)^2", "floor(x/2)^2", "bit(x,1)^2"])
     def test_powers_of_functions_in_latex(self, weight: str) -> None:
         interp = Interpreter(style="latex")

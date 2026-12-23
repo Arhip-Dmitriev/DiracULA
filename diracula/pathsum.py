@@ -5084,7 +5084,7 @@ def _rounded(e: sympy.Basic) -> bool:
     if not isinstance(e, (sympy.floor, sympy.ceiling)):
         return False
     real = e.args[0].replace(
-        lambda x: isinstance(x, sympy.log) and _nonnegative(x.args[0]),
+        lambda x: isinstance(x, sympy.log) and x.free_symbols and _nonnegative(x.args[0]),
         lambda _: sympy.Dummy(real=True),
     )
     return bool(e.func(real).is_integer)

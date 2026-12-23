@@ -359,7 +359,7 @@ def _cpow(base: complex, exp: object) -> np.ndarray:
     """``base ** exp`` elementwise, exact for base -1."""
     e = np.asarray(exp)
     if complex(base) == -1 and e.dtype.kind in "iu":
-        return 1 - 2 * (e % 2)
+        return np.asarray(1 - 2 * (e % 2))
     return np.asarray(np.power(complex(base), e))
 
 

@@ -143,6 +143,29 @@ class TestConjugate:
         agrees(source, lambda k: 1 if k == 0 else 0.5, grid(k=range(3)))
 
 
+class TestPowers:
+    def test_nilpotent_operator(self) -> None:
+        source = "var k\ngate N = |0><1|\n|p> = N^k |1>\nvar r = 2 <0|p> + 3 <1|p>"
+        agrees(source, lambda k: {0: 3, 1: 2}.get(k, 0), grid(k=range(4)))
+
+    def test_affine_map_of_unit_slope(self) -> None:
+        source = """var a
+var b
+var k
+gate A = |x>_16 -> |(a*x + b) % 16>_16
+|p> = A^k |1>_16
+|w> = sum(x in 0..16){ x |x>_16 }
+var r = <w|p>"""
+
+        def orbit(a: int, b: int, k: int) -> int:
+            x = 1
+            for _ in range(k):
+                x = (a * x + b) % 16
+            return x
+
+        agrees(source, orbit, grid(a=range(1, 4), b=(0, 3), k=range(4)))
+
+
 class TestUnclosedForms:
     def test_phase_oracle_beside_a_fourier_kernel(self) -> None:
         source = """var n

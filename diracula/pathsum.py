@@ -1935,6 +1935,18 @@ def _contract(
     return _close(_signs(amp, [b.symbol for b in bound]), bound, {})
 
 
+def _quotient_symbol(a: Expr, d: Expr) -> sympy.Dummy:
+    """An integer for ``a/d``, d a divisor of a, with the sign known for a when d is not
+    negative."""
+    known, least = d.is_nonnegative, _lower(a)
+    return sympy.Dummy(
+        "q",
+        integer=True,
+        positive=True if known and least is not None and least > 0 else None,
+        nonnegative=True if known and a.is_nonnegative else None,
+    )
+
+
 def _geometric(amp: Expr, b: Bound, others: Sequence[Bound] = ()) -> Expr | None:
     """``sum_b amp`` for ``amp = C e^{2 pi i b L / R}`` over ``0..R-1``; else None. An index
     of ``others`` over ``0..R-1`` with unit weight in L is pinned to the rest of L mod R.
@@ -1945,7 +1957,7 @@ def _geometric(amp: Expr, b: Bound, others: Sequence[Bound] = ()) -> Expr | None
     for a, d in _DIVISIBLE.get():
         if not a.free_symbols <= amp.free_symbols:
             continue
-        q = sympy.Dummy("q", integer=True, positive=True)
+        q = _quotient_symbol(a, d)
         to, back = {a: d * q}, {q: a / d}
         done = _geometric_core(
             expand(amp.subs(to)),
@@ -2331,7 +2343,7 @@ def _inside(val: Expr, b: Bound, bounds: Sequence[Bound]) -> bool:
     if _inside_plain(val, b, bounds):
         return True
     for a, d in _DIVISIBLE.get():
-        q = sympy.Dummy("q", integer=True, positive=True)
+        q = _quotient_symbol(a, d)
         to = {a: d * q}
 
         def sub(x: Bound, to: dict[Expr, Expr] = to) -> Bound:
@@ -3931,7 +3943,7 @@ def _repeated_partners(
     free: list[tuple[Expr, Expr]] = []
     for m, v in parts:
         c = sympy.cancel(v / unit)
-        if c.free_symbols and sympy.denom(c) == 1 and c.is_integer is not False:
+        if c.free_symbols and sympy.denom(c) == 1 and c.is_integer:
             total += m * c
         elif v.is_Integer:
             integers = True
@@ -4547,7 +4559,7 @@ def _abs2(a: Expr) -> Expr:
         return tidy(expand(a * conjugate(a)))
     out = sympy.S.One
     for f in sympy.Mul.make_args(a):
-        if f.is_Pow and f.base == -1 and f.exp.is_real is not False:
+        if f.is_Pow and f.base == -1 and f.exp.is_real:
             continue
         if f in (sympy.I, -sympy.I) or f == -1:
             continue
@@ -4979,7 +4991,7 @@ def _integer_parts(u: Expr, m: Expr) -> Iterator[tuple[Expr, Expr]]:
     and with a dividend a of each :func:`divisible` fact b | a read as ``b q``."""
     yield sympy.S.Zero, u
     for a, d in [(None, None), *_DIVISIBLE.get()]:
-        q = sympy.Dummy("q", integer=True, positive=True)
+        q = _quotient_symbol(a, d) if a is not None else None
         to, back = ({a: d * q}, {q: a / d}) if a is not None else ({}, {})
         terms = sympy.Add.make_args(expand(sympy.sympify(u).subs(to) / m))
         whole = sympy.Add(*(t for t in terms if t.is_integer))

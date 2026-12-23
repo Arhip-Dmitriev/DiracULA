@@ -64,7 +64,7 @@ def zero_form(e: Expr) -> Expr:
     e = P.tidy(real_parts(e))
     if e == 0 or e.has(sympy.Sum):
         return e
-    phased = sympy.powsimp(P.expand(e.rewrite(sympy.exp)), force=True)
+    phased = sympy.powsimp(P.expand(e.rewrite(sympy.exp)))
     return sympy.S.Zero if sympy.simplify(phased) == 0 else e
 
 
@@ -351,10 +351,24 @@ def nonnegative(e: Expr) -> bool:
         lo = sympy.S.Zero if x.is_nonnegative else None
     if lo is None or not lo.is_finite:
         return False
+    if not _defined(e, x):
+        return False
     at = sympy.simplify(e.subs(x, lo))
     if not (at.is_number and at.is_positive):
         return False
-    return _roots_outside(e)
+    return _roots_outside(e, whole=False)
+
+
+def _defined(e: Expr, x: sympy.Symbol) -> bool:
+    """Whether every power in ``e`` is real and finite on the range of its only symbol ``x``."""
+    for f in e.atoms(sympy.Pow):
+        if x not in f.base.free_symbols or (f.exp.is_Integer and f.exp > 0):
+            continue
+        if not (nonnegative(f.base) or (f.exp.is_Integer and nonnegative(-f.base))):
+            return False
+        if not (f.exp.is_Rational and f.exp > 0 or _roots_outside(f.base, whole=False)):
+            return False
+    return not e.has(sympy.log, sympy.tan)
 
 
 def real_parts(e: Expr) -> Expr:
@@ -390,7 +404,7 @@ def lower_bound(e: Expr) -> Expr | None:
                 return None
             total += lb
         return total
-    if e.is_Mul and e.args[0].is_number and e.args[0] < 0:
+    if e.is_Mul and e.args[0].is_number and e.args[0].is_negative:
         ub = upper_bound(sympy.Mul(*e.args[1:]))
         return None if ub is None else e.args[0] * ub
     if e.is_Mul:
@@ -424,7 +438,7 @@ def upper_bound(e: Expr) -> Expr | None:
                 return None
             total += ub
         return total
-    if e.is_Mul and e.args[0].is_number:
+    if e.is_Mul and e.args[0].is_number and e.args[0].is_real:
         rest = sympy.Mul(*e.args[1:])
         b = upper_bound(rest) if e.args[0] > 0 else lower_bound(rest)
         return None if b is None else e.args[0] * b
@@ -457,9 +471,9 @@ def known_nonzero(e: Expr) -> bool:
     return _roots_outside(e)
 
 
-def _roots_outside(e: Expr) -> bool:
+def _roots_outside(e: Expr, whole: bool = True) -> bool:
     """Whether ``e``, of one real symbol, has finitely many real roots, none in that symbol's
-    range."""
+    range; roots between integers are allowed for an integer symbol when ``whole``."""
     free = [x for x in e.free_symbols if x.is_real]
     if len(free) != 1 or len(e.free_symbols) != 1:
         return False
@@ -472,7 +486,7 @@ def _roots_outside(e: Expr) -> bool:
         return roots is sympy.S.EmptySet
     lo, hi = _span_of(x) or (sympy.S.Zero if x.is_nonnegative else -sympy.oo, sympy.oo)
     for r in roots:
-        if x.is_integer and r.is_integer is False:
+        if whole and x.is_integer and r.is_integer is False:
             continue
         if bool(sympy.simplify(r - lo).is_negative) or bool(sympy.simplify(r - hi).is_positive):
             continue
@@ -611,7 +625,10 @@ def _power_monomial(
             return None
         else:
             ak = a**k
-            image = lambda y: sympy.Mod(ak * y + b * sympy.cancel((ak - 1) / (a - 1)), levels)
+            steps = sympy.cancel((ak - 1) / (a - 1))
+            if b != 0 and not known_nonzero(a - 1):
+                steps = sympy.Piecewise((k, sympy.Eq(a, 1)), (steps, True))
+            image = lambda y: sympy.Mod(ak * y + b * steps, levels)
     elif (cst := _xor_constant(x, v)) is not None:
         image = lambda y: P.xor(y, cst * sympy.Mod(k, 2))
     else:
@@ -815,7 +832,9 @@ def _power_low_rank(op: P.Operator, k: Expr, name: str, signed: bool) -> P.Opera
     for la, e in spec:
         gap = sympy.simplify(la - alpha)
         if gap == 0:
-            hk = k * alpha ** (k - 1)
+            if alpha != 0 and not (known_nonzero(alpha) or positive(k)):
+                raise OperatorError(f"{what}: {alpha} not known to be nonzero")
+            hk = k * alpha ** (k - 1) if alpha != 0 else sympy.KroneckerDelta(k, 1)
         elif known_nonzero(gap):
             hk = (la**k - alpha**k) / gap
         else:

@@ -342,3 +342,11 @@ class TestScalarSums:
 
         source = f"var n, m\nvar r = sum(j in {lo}..{hi}){{ {body} }}"
         agrees(source, total, grid(n=range(5), m=range(4)))
+class TestComparisons:
+    def test_roots_of_complex_symbols_stay_apart(self) -> None:
+        interp = Interpreter()
+        out = interp.execute(
+            "var a: complex, b: complex\n|p> = sqrt(a)*sqrt(b)|0>\n|q> = sqrt(a*b)|0>\n"
+            "show(|p> == |q>)"
+        )
+        assert "true" not in out

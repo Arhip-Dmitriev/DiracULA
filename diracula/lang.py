@@ -718,15 +718,6 @@ def _has_gate(op: P.Operator) -> bool:
     return False
 
 
-def _zero_form(e: sympy.Expr) -> sympy.Expr:
-    """``e`` tidied, or 0 when its powers of i and -1 written as exponentials cancel."""
-    e = P.tidy(e)
-    if e == 0 or e.has(sympy.Sum):
-        return e
-    phased = sympy.powsimp(P.expand(e.rewrite(sympy.exp)), force=True)
-    return sympy.S.Zero if sympy.simplify(phased) == 0 else e
-
-
 def _abs(v: sympy.Expr) -> sympy.Expr:
     """``|v|``, as the root of ``v conj(v)`` in real form for a sum with exponentials."""
     if isinstance(v, sympy.Add) and v.has(sympy.exp) and not v.has(sympy.Sum):
@@ -3371,7 +3362,7 @@ class Interpreter:
             if not isinstance(diff, P.State):
                 raise LangTypeError(f"{op} compares two kets or two bras")
             ket = P.dagger(diff) if diff.bra else diff
-            return rel(_zero_form(P.norm2(ket)), 0)
+            return rel(O.zero_form(P.norm2(ket)), 0)
         if not (isinstance(a, P.Operator) and isinstance(b, P.Operator)):
             raise LangTypeError(f"{op} compares scalars, got {self._kind(a)} and {self._kind(b)}")
         layout = self._layout(a) or self._layout(b)
@@ -3384,7 +3375,7 @@ class Interpreter:
             diff = self._binary("-", self._juxt(a, probe), self._juxt(b, probe))
             if not isinstance(diff, P.State):
                 raise LangTypeError(f"{op}: the operators do not map kets to kets")
-            return rel(_zero_form(P.norm2(diff)), 0)
+            return rel(O.zero_form(P.norm2(diff)), 0)
 
     def _expanded(self, op: P.Operator) -> P.Operator | None:
         """A derived operator without gates evaluated on its registers, or None when its

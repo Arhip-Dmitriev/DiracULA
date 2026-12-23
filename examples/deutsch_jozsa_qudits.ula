@@ -1,6 +1,7 @@
 # Deutsch-Jozsa over Z_d^n, n and d symbolic: one oracle query separates a constant f from a
 # balanced f. The oracle adds f(x) to the target mod d.
 var n, d, c
+assume n >= 1
 
 gate F = |x>_d -> 1/sqrt(d) sum(y in 0..d){ e^(2*pi*i*x*y/d) |y>_d }
 gate Fd = |x>_d -> 1/sqrt(d) sum(y in 0..d){ e^(-2*pi*i*x*y/d) |y>_d }

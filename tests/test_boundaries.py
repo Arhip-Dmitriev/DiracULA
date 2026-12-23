@@ -45,6 +45,16 @@ def values(source: str, points: list[dict[str, int]]) -> list[complex]:
     return out
 
 
+def overlap(head: str) -> sympy.Expr:
+    """The amplitude of ``|0..0>`` after a balanced Deutsch-Jozsa oracle."""
+    interp = Interpreter()
+    interp.execute(
+        head + "gate U = |x>|y> -> |x>|y xor bit(x, 0)>\n"
+        "|t> = |0>^@n @ |->\nvar r = <t|(H^@n @ I) U (H^@n @ H) (|0>^@n @ |1>)"
+    )
+    return interp.values["r"]
+
+
 def grid(**axes: range | tuple[int, ...]) -> list[dict[str, int]]:
     points: list[dict[str, int]] = [{}]
     for name, axis in axes.items():
@@ -81,6 +91,13 @@ var r = <u|v>"""
         agrees(
             f"var n\nvar r = sum(x in 0..2^n){{ (-1)^dot(x,{mask}) }}",
             lambda n: sum((-1) ** dot(x, mask) for x in range(2**n)),
+            grid(n=range(5)),
+        )
+
+    def test_weights_by_parity(self) -> None:
+        agrees(
+            "var n\n|b> = sum(x in 0..2^n){ ifelse(x % 2 == 0, 2, -1) |x>_(2^n) }\nvar r = <b|b>",
+            lambda n: sum(4 if x % 2 == 0 else 1 for x in range(2**n)),
             grid(n=range(5)),
         )
 
@@ -141,6 +158,47 @@ class TestConjugate:
     def test_power_of_a_projector_at_zero(self) -> None:
         source = "var k\ngate A = |0><0|\n|p> = A^k |+>\nvar r = <p|p>"
         agrees(source, lambda k: 1 if k == 0 else 0.5, grid(k=range(3)))
+
+
+class TestEmptyRegisters:
+    def test_one_value_of_a_register(self) -> None:
+        source = """var n
+|b> = sum(x in 0..2^(n+1)){ ifelse(x == 3, 1, 0) |x>_(2^(n+1)) }
+var r = <b|b>"""
+        agrees(source, lambda n: 1 if n >= 1 else 0, grid(n=range(4)))
+
+    def test_first_value_of_an_empty_range(self) -> None:
+        source = "var n\n|b> = |1> + sum(x in 0..n){ ifelse(x == 0, 1, 0) |0> }\nvar r = <0|b>"
+        agrees(source, lambda n: 1 if n >= 1 else 0, grid(n=range(4)))
+
+    def test_product_states_without_factors(self) -> None:
+        agrees("var n\nvar r = <0|^@n |1>^@n", lambda n: n == 0, grid(n=range(4)))
+
+    def test_sign_sum_of_no_qubits(self) -> None:
+        source = "var n\n|a> = sum(x in 0..2^n){ (-1)^x |0> }\nvar r = <0|a>"
+        agrees(source, lambda n: n == 0, grid(n=range(4)))
+
+    def test_dimension_assumed_at_least_one(self) -> None:
+        source = """var n
+var w
+assume n >= 1
+assume w < n
+|p> = sum(x in 0..n){ ifelse(x == n - 1, 1, 0) |(x+w) % n>_n }
+|q> = sum(x in 0..n){ |x>_n }
+gate F = |x>_n -> 1/sqrt(n) sum(y in 0..n){ e^(2*pi*i*x*y/n) |y>_n }
+|f> = F |p>
+var r = <q|f>"""
+
+        def total(n: int, w: int) -> complex:
+            x = (n - 1 + w) % n
+            return sum(cmath.exp(2j * cmath.pi * x * y / n) for y in range(n)) / n**0.5
+
+        agrees(source, total, [at for at in grid(n=range(1, 5), w=range(4)) if at["w"] < at["n"]])
+
+    def test_amplitude_beside_a_unit_size(self) -> None:
+        assert str(overlap("var n\n")) == "KroneckerDelta(1, 2**n)"
+        assert overlap("var n\nassume n >= 1\n") == 0
+        assert overlap("var n = 3\n") == 0
 
 
 class TestPowers:

@@ -8,6 +8,7 @@ from diracula import Program
 
 ula = Program()
 n, d, c = ula.var("n", "d", "c")
+ula("assume n >= 1")
 ula("gate F = |x>_d -> 1/sqrt(d) sum(y in 0..d){ e^(2*pi*i*x*y/d) |y>_d }")
 ula("gate Fd = |x>_d -> 1/sqrt(d) sum(y in 0..d){ e^(-2*pi*i*x*y/d) |y>_d }")
 ula("gate U_const = |x>|y>_d -> |x>|(y + c) % d>_d")  # f(x) = c

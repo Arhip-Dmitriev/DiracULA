@@ -237,17 +237,18 @@ class TestSymbolic:
 
     def test_measure_is_an_expression(self) -> None:
         source = (
-            "var n\n|p> = |0>^@n @ |1>\n(H^@n @ H)|p>\ngate U = |x>|y> -> |x>|y xor bit(x, 0)>\n"
+            "|p> = |0>^@n @ |1>\n(H^@n @ H)|p>\ngate U = |x>|y> -> |x>|y xor bit(x, 0)>\n"
             "U|p>\n(H^@n @ I)|p>\nvar x = floor(measure|p> / 2)\nshow(x)"
         )
-        assert run(source)[1] == "x = [(1, 1)]"
+        assert run("var n\n" + source)[1] == "x = [(1 % (2^n), 1)]"
+        assert run("var n\nassume n >= 1\n" + source)[1] == "x = [(1, 1)]"
 
     def test_measure_is_the_same_for_every_size(self) -> None:
         source = (
             "func f(x) = bit(x, 0)\ngate U = |x>|y> -> |x>|y xor f(x)>\n"
             "|p> = (H^@n @ I) U (H^@n @ H) (|0>^@n @ |1>)\nvar z = measure|p>\nshow(z)"
         )
-        for head in ("var n\n", "var n = 3\n", "var n = 40\n"):
+        for head in ("var n\nassume n >= 1\n", "var n = 3\n", "var n = 40\n"):
             assert run(head + source)[1] == "z = [(k1 + 2, 0.5) : k1 in 0..2]", head
 
     def test_operators_act_on_the_mixture(self) -> None:
@@ -585,7 +586,7 @@ class TestControlFlow:
             "|q> = (Fd^@n @ I) U_c (F^@n @ Fd) |p>\n|r> = (Fd^@n @ I) U_b (F^@n @ Fd) |p>\n"
             "show(<t|q>, <t|r>)"
         )
-        assert run(source)[1] == "<t|q> = e^(2*pi*i*c/d)\n<t|r> = 0"
+        assert run(source)[1] == "<t|q> = e^(2*pi*i*c/d)\n<t|r> = [1 = d^n]"
 
     def test_bit_dot(self) -> None:
         source = (

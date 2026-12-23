@@ -716,7 +716,8 @@ _LEVELS: ContextVar[frozenset[sympy.Symbol]] = ContextVar("pathsum_levels", defa
 
 @contextmanager
 def dimensional(dims: Sequence[Expr | None]) -> Iterator[None]:
-    """A scope in which each symbol of ``dims`` is a register dimension, at least 2."""
+    """A scope in which each symbol of ``dims`` is a register dimension, at least 2 unless its
+    range states a positive lower or a smaller upper bound."""
     token = _LEVELS.set(_LEVELS.get() | {d for d in dims if isinstance(d, sympy.Symbol)})
     try:
         yield
@@ -729,9 +730,10 @@ def _lower(e: Expr) -> Expr | None:
     if e.is_number:
         return e if e.is_real else None
     if e.is_Symbol:
-        lo = (_RANGES.get() or {}).get(e, (None, None))[0]
+        lo, hi = (_RANGES.get() or {}).get(e, (None, sympy.oo))
         known = _lower(lo) if lo is not None and lo.is_finite else None
-        least = TWO if e in _LEVELS.get() else None
+        stated = (known is not None and known > 0) or (hi.is_number and hi < 2)
+        least = TWO if e in _LEVELS.get() and not stated else None
         if least is None and e.is_nonnegative:
             least = sympy.S.One if e.is_integer and e.is_positive else sympy.S.Zero
         return max((x for x in (known, least) if x is not None), default=None)
@@ -1983,6 +1985,17 @@ def _low_part(v: Expr, size: Expr, bounds: Sequence[Bound] = ()) -> Expr:
     return v if _fits_below(v, size, bounds) else sympy.Mod(v, size)
 
 
+def _full_sum(size: Expr, v: Expr, bounds: Sequence[Bound] = ()) -> Expr:
+    """``size [v = 0 mod size]``: ``[size = 1]`` for ``size = p^w`` and an integer v prime to
+    p, and for v = 1 or -1."""
+    if v.is_Integer and v != 0 and not size.is_Integer:
+        base = size.as_base_exp()[0]
+        prime = base.is_Integer and base > 1 and math.gcd(int(base), int(v)) == 1
+        if prime or (abs(v) == 1 and size.is_positive):
+            return sympy.KroneckerDelta(size, 1)
+    return size * sympy.KroneckerDelta(_low_part(v, size, bounds), 0)
+
+
 def _geometric_core(amp: Expr, b: Bound, others: Sequence[Bound]) -> Expr | None:
     if b.lo != 0:
         return None
@@ -2017,8 +2030,7 @@ def _geometric_core(amp: Expr, b: Bound, others: Sequence[Bound]) -> Expr | None
         pos = [x for c, x in signs if c == 1]
         neg = [x for c, x in signs if c == -1]
         if len(parts) == 1:
-            low = _low_part(signs[0][1], count, others)
-            return rest * other * count * sympy.KroneckerDelta(low, 0)
+            return rest * other * _full_sum(count, signs[0][1], others)
         if len(pos) == 1 and len(neg) == 1:
             if all(_fits_below(x, count, others) for x in (*pos, *neg)):
                 return rest * other * count * sympy.KroneckerDelta(pos[0], neg[0])
@@ -2080,20 +2092,6 @@ def _geometric_any(amp: Expr, b: Bound, pair: bool = False) -> Expr | None:
     return first * sympy.Piecewise((count, sympy.Eq(r, 1)), (closed, True))
 
 
-def _sum_out(amp: Expr, bound: list[Bound]) -> Expr:
-    for b in _inner_first(bound):
-        if b.symbol not in amp.free_symbols:
-            amp = amp * (b.hi - b.lo + 1)
-            continue
-        geo = _geometric(amp, b, bound)
-        if geo is None:
-            geo = _bit_character(amp, b, {})
-        if geo is None:
-            geo = _geometric_any(amp, b)
-        amp = geo if geo is not None else sympy.Sum(amp, (b.symbol, b.lo, b.hi)).doit()
-    return amp
-
-
 def _character(f: Expr, sym: sympy.Symbol) -> tuple[Expr, Expr] | None:
     """``(v, d)`` for a factor ``(-1)^bitdot(sym, v)`` (d = 2) or
     ``e^{+-2 pi i ddot(sym, v, d)/d}``."""
@@ -2144,9 +2142,9 @@ def _parity(amp: Expr, b: Bound, bound: Sequence[Bound]) -> Expr | None:
         return None
     partner = next((x for x in bound if x.symbol == v), None)
     alike = partner is not None and partner.lo == 0 and same(partner.hi, b.hi)
-    if not (alike or (v.is_Integer and _fits_below(v, b.hi + 1))):
+    if not (alike or v.is_Integer):
         return None
-    return rest * (b.hi + 1) * sympy.KroneckerDelta(v, 0)
+    return rest * ((b.hi + 1) * sympy.KroneckerDelta(v, 0) if alike else _full_sum(b.hi + 1, v))
 
 
 def _eliminate_deltas(t: Term, limits: dict[sympy.Symbol, Expr] | None = None) -> Term:
@@ -2200,6 +2198,31 @@ def _eliminate_deltas(t: Term, limits: dict[sympy.Symbol, Expr] | None = None) -
             if amp is not None:
                 t, changed = Term(amp, t.bound, t.kets), True
     return t
+
+
+def _clipped(t: Term, limits: dict[sympy.Symbol, Expr]) -> Term | None:
+    """``t`` with a factor ``[i = c]`` summed out for an integer c in ``0..p-1`` and an index i
+    over ``0..N-1``, N a natural symbol (c = 0) or ``p^w`` with a natural symbol w, times
+    ``1 - [N = 0]`` or, for c > 0, ``1 - [p^w = 1]``; None without one."""
+    for f in sympy.Mul.make_args(t.amp):
+        if not isinstance(f, sympy.KroneckerDelta):
+            continue
+        for sym, val in (f.args, f.args[::-1]):
+            b = next((x for x in t.bound if x.symbol == sym), None)
+            if b is None or b.lo != 0 or not val.is_Integer or val < 0 or _binds(t, b):
+                continue
+            size = _size(b)
+            base, w = size.as_base_exp()
+            if val == 0 and size.is_Symbol:
+                w = size
+            elif not (base.is_Integer and w.is_Symbol and val < base):
+                continue
+            if w.is_Dummy or w in limits or not (w.is_integer and w.is_nonnegative):
+                continue
+            t = _subs_term(t, {sym: val})
+            empty = sympy.KroneckerDelta(size, 0 if val == 0 else 1)
+            return Term(t.amp * (1 - empty), t.bound, t.kets)
+    return None
 
 
 def _joint_deltas(amp: Expr, syms: set[sympy.Symbol]) -> Expr | None:
@@ -2362,18 +2385,17 @@ def _inside_plain(val: Expr, b: Bound, bounds: Sequence[Bound]) -> bool:
 
 
 def _at_least(hi: Expr, v: Expr) -> bool:
-    """Whether ``hi >= v`` for every value of its symbols of at least 1 (register widths) or 2
-    (dimensions, the bases of symbolic powers), ``hi`` being ``d^w - 1``-like and growing in
-    each symbol."""
+    """Whether ``hi >= v`` for every value of its symbols from their lower bounds on, ``hi``
+    being ``d^w - 1``-like and growing in each symbol."""
     syms = [x for x in hi.free_symbols if not isinstance(x, sympy.Dummy)]
-    if not syms or not all(x.is_nonnegative for x in syms):
+    least = {x: _lower(x) for x in syms}
+    if not syms or not all(x is not None and x >= 0 for x in least.values()):
         return False
-    bases = {x.base for x in hi.atoms(sympy.Pow) if not x.exp.is_number}
-    least = {x: TWO if x in bases else sympy.S.One for x in syms}
     low = hi.xreplace(least)
     if not low.is_Integer or low < v:
         return False
-    return all(sympy.diff(hi, x).xreplace(least).is_positive for x in syms)
+    above = {x: v + sympy.Dummy(integer=True, nonnegative=True) for x, v in least.items()}
+    return all(sympy.diff(hi, x).xreplace(above).is_nonnegative for x in syms)
 
 
 def _reaches(hi: Expr, v: Expr) -> bool:
@@ -2411,14 +2433,9 @@ def _size(b: Bound) -> Expr:
 
 
 def _filled(b: Bound, others: Sequence[Bound], limits: dict[sympy.Symbol, Expr]) -> bool:
-    """Whether the range of ``b`` has a value: proved when its ends hold an index of ``others``
-    or a value below ``limits``, taken for granted for the others."""
+    """Whether the range of ``b`` provably has a value."""
     size = _size(b)
-    if size.is_Integer:
-        return bool(size > 0)
-    if not any(x.is_Dummy or x in limits for x in size.free_symbols):
-        return True
-    return _never_below(size, 1, others, limits)
+    return bool(size > 0) if size.is_Integer else _never_below(size, 1, others, limits)
 
 
 def _never_below(
@@ -2437,17 +2454,23 @@ def _never_below(
 def _summable(
     b: Bound, bound: Sequence[Bound], limits: dict[sympy.Symbol, Expr] | None = None
 ) -> bool:
-    """Whether no other range of ``bound`` depends on ``b``, and the length of its own range,
-    when it depends on other indices or on a value below ``limits``, is never negative."""
+    """Whether no other range of ``bound`` depends on ``b``, and the length of its own range is
+    never negative over the ranges of ``bound`` and the values below ``limits``."""
     others = [x for x in bound if x.symbol != b.symbol]
     size, tops = _size(b), {k: v for k, v in (limits or {}).items() if k != b.symbol}
     if any(_holds(x, b.symbol) for x in others):
         return False
     if size.is_Integer:
         return bool(size >= 0)
-    if not any(x.is_Dummy or x in tops for x in size.free_symbols):
-        return True
     return _never_below(size, 0, others, tops)
+
+
+def _counted(b: Bound, bound: Sequence[Bound], limits: dict[sympy.Symbol, Expr]) -> Expr | None:
+    """The number of values of ``b``, ``max(0, size)`` where the size may be negative; None when
+    another range of ``bound`` depends on ``b``."""
+    if any(_holds(x, b.symbol) for x in bound if x is not b):
+        return None
+    return _size(b) if _summable(b, bound, limits) else sympy.Max(0, _size(b))
 
 
 def _power_sum(amp: Expr, b: Bound) -> Expr | None:
@@ -2708,6 +2731,11 @@ def _listed(s: State) -> list[Term] | None:
 
 def simplify(s: State) -> State:
     """Terms tidied, zero terms dropped, and bound indices outside every ket summed out."""
+    with dimensional(s.dims):
+        return _simplified(s)
+
+
+def _simplified(s: State) -> State:
     _collect_registers(s)
     listed = _listed(s)
     if listed:
@@ -2719,11 +2747,14 @@ def simplify(s: State) -> State:
         amp = tidy(t.amp)
         bound = list(t.bound)
         for b in _inner_first(bound):
-            if any(b.symbol in k.free_symbols for k in t.kets) or not _summable(b, bound):
+            if any(b.symbol in k.free_symbols for k in t.kets):
                 continue
-            if b.symbol not in amp.free_symbols:
-                amp = amp * (b.hi - b.lo + 1)
+            count = None if b.symbol in amp.free_symbols else _counted(b, bound, {})
+            if count is not None:
+                amp = amp * count
                 bound.remove(b)
+                continue
+            if not _summable(b, bound):
                 continue
             geo = _geometric(amp, b, bound)
             if geo is None:
@@ -3456,16 +3487,10 @@ def _bit_character(amp: Expr, b: Bound, limits: dict[sympy.Symbol, Expr]) -> Exp
 
     def top_ok(v: Expr, size: Expr) -> bool:
         for leaf in _xor_leaves(v):
-            if leaf.is_Integer:
-                if int(leaf) < 0 or (size.is_Integer and int(leaf) >= int(size)):
-                    return False
-                continue
-            if same(leaf, size - 1):
+            if leaf.is_Integer or same(leaf, size - 1) or _fits_below(leaf, size):
                 continue
             top = limits.get(leaf) if isinstance(leaf, sympy.Symbol) else None
-            if (top is None or not same(top, size)) and not _in_known_range(
-                leaf, Bound(sym, sympy.S.Zero, size - 1)
-            ):
+            if top is None or not same(top, size):
                 return False
         return True
 
@@ -3484,8 +3509,11 @@ def _bit_character(amp: Expr, b: Bound, limits: dict[sympy.Symbol, Expr]) -> Exp
             return None
     v = _xor_of(partners)
     other = sympy.Add(*(t for t in terms if t not in mine))
+    if v.is_Integer:
+        return rest * (-1) ** other * _full_sum(size, v)
     if all(top_ok(p, size) for p in partners):
-        return rest * (-1) ** other * size * sympy.KroneckerDelta(v, 0)
+        low = [_low_part(x, size) if x.is_Integer else x for x in _xor_leaves(v)]
+        return rest * (-1) ** other * size * sympy.KroneckerDelta(_xor_of(low), 0)
     return None
 
 
@@ -3543,8 +3571,7 @@ def _digit_character(amp: Expr, b: Bound, others: Sequence[Bound]) -> Expr | Non
             return (
                 rest
                 * sympy.exp(2 * sympy.pi * sympy.I * other)
-                * size
-                * (sympy.KroneckerDelta(_low_part(parts[0][1], size, others), 0))
+                * _full_sum(size, parts[0][1], others)
             )
         if len(parts) == 2 and parts[0][0] in (1, -1) and parts[0][0] + parts[1][0] == 0:
             return (
@@ -3969,6 +3996,34 @@ def _repeated_partners(
     return sympy.KroneckerDelta(y, sympy.Mod(-sign * total, d) * unit)
 
 
+def _at_unit(x: sympy.Mul) -> Expr:
+    """``x`` with its powers of a base p at ``p^w = 1`` beside a factor ``[p^w = 1]``, and with
+    w = 0 where p is an integer above 1 and w a symbol."""
+    for f in x.args:
+        if not isinstance(f, sympy.KroneckerDelta) or 1 not in f.args:
+            continue
+        size = f.args[0] if f.args[1] == 1 else f.args[1]
+        rest = x / f
+        if not size.is_Pow or rest.has(sympy.Sum, sympy.KroneckerDelta):
+            continue
+        base, w = size.args
+        if base.is_Integer and base > 1 and w.is_Symbol:
+            new = rest.subs(w, 0)
+        else:
+            unit = [
+                a for a in sympy.Mul.make_args(rest) if a.is_Pow and _is_integer_power(a, base, w)
+            ]
+            new = rest / sympy.Mul(*unit)
+        if new != rest and not new.has(sympy.zoo, sympy.nan, sympy.oo):
+            return f * new
+    return x
+
+
+def _is_integer_power(a: Expr, base: Expr, w: Expr) -> bool:
+    """Whether ``a`` is ``(p^w)^k`` for an integer k."""
+    return bool(a.base == base and sympy.cancel(a.exp / w).is_Integer)
+
+
 def _delta_tidy(e: Expr) -> Expr:
     """``[xor(a, c) = 0]`` as ``[a = c]``, squared deltas as deltas, and deltas whose sides
     differ over the running :func:`ranged` scope as 0."""
@@ -4034,6 +4089,7 @@ def _delta_tidy(e: Expr) -> Expr:
         ),
         lambda x: sympy.KroneckerDelta(x.args[0].exp, x.args[1].exp),
     )
+    e = e.replace(lambda x: x.is_Mul, _at_unit)
     return e.replace(
         lambda x: x.is_Pow and isinstance(x.base, sympy.KroneckerDelta) and x.exp.is_positive,
         lambda x: x.base,
@@ -4171,6 +4227,8 @@ def _delta_zero(v: Expr) -> Expr:
     leaves = _xor_leaves(v)
     if len(leaves) == 2:
         return sympy.KroneckerDelta(*leaves)
+    if isinstance(v, sympy.Mod) and v.args[0] == 1 and v.args[1].is_nonnegative:
+        return sympy.KroneckerDelta(v.args[1], 1)
     if len(leaves) > 2:
         return sympy.KroneckerDelta(leaves[0], _xor_of(leaves[1:]))
     if isinstance(v, sympy.Mul):
@@ -4229,10 +4287,17 @@ def _close_bounded(
         if len(t.bound) < len(bound):
             amp, bound, progress = _delta_tidy(tidy(t.amp)), list(t.bound), True
             continue
+        clipped = _clipped(t, limits)
+        if clipped is not None:
+            amp, bound, progress = _delta_tidy(tidy(clipped.amp)), list(clipped.bound), True
+            continue
         ready = [b for b in _inner_first(bound) if _summable(b, bound, limits)]
-        for b in ready:
-            if b.symbol not in amp.free_symbols:
-                done = amp * (b.hi - b.lo + 1)
+        for b in _inner_first(bound):
+            count = None if b.symbol in amp.free_symbols else _counted(b, bound, limits)
+            if count is not None:
+                done = amp * count
+            elif b not in ready:
+                continue
             else:
                 done = _geometric(amp, b, bound)
                 if done is None:

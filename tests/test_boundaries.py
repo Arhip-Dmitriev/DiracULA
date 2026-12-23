@@ -187,3 +187,15 @@ var r = <w|q>"""
         interp = Interpreter(style="latex")
         out = interp.execute(f"var n\n|s> = sum(x in 0..2^n){{ {weight} |x> }}\nshow(|s>)")
         assert out.startswith("$") and "^{2}" in out
+
+
+class TestPhases:
+    @pytest.mark.parametrize(("k", "s"), [(8, 6), (3, 5), (1, 3), (5, 7)])
+    def test_overlap_of_rotated_states(self, k: int, s: int) -> None:
+        got = value(
+            f"var t: real\n|a> = cos(t) |0> + e^(i*pi*{s}/12) sin(t) |1>\n"
+            f"|b> = e^(i*pi*{k}/12) |0> + e^(i*pi/4) |1>\nvar r = <a|b>",
+            t=1,
+        )
+        first, second = cmath.exp(1j * cmath.pi * k / 12), cmath.exp(1j * cmath.pi * (3 - s) / 12)
+        assert abs(got - first * cmath.cos(1) - second * cmath.sin(1)) < 1e-9

@@ -18,16 +18,20 @@ integer coefficients reduce mod q, anything else stays unevaluated; other inputs
 own ``eval``, whose nested calls stop at a fixed depth. ``powsimp`` gets ``exp`` exponents
 expanded into sums, retries an input it asserts on with powers of ``I`` written as exponentials,
 and returns the input unchanged if that fails too.
+``trig_split`` finds no split of two terms whose ratio has a power of -1 other than -1 itself.
 """
 
 from __future__ import annotations
 
+from importlib import import_module
 from typing import Any
 
 import sympy  # type: ignore[import-untyped]  # sympy ships no py.typed marker
 
 _ORIGINAL = sympy.Mod.eval.__func__
 _POWSIMP = sympy.powsimp
+_FU: Any = import_module("sympy.simplify.fu")
+_TRIG_SPLIT = _FU.trig_split
 _NESTED: list[None] = []
 _DEPTH = 24
 
@@ -106,6 +110,15 @@ def _eval(cls: type, p: sympy.Expr, q: sympy.Expr) -> sympy.Expr | None:
     return cls(sympy.Mul(*args), q)
 
 
+def _trig_split(a: sympy.Expr, b: sympy.Expr, two: bool = False) -> Any:
+    """sympy's own ``trig_split``; None for a ratio with a power of -1 other than -1."""
+    for part in _FU.Factors(a).normal(_FU.Factors(b)):
+        if part.factors.get(sympy.S.NegativeOne, 1) != 1:
+            return None
+    return _TRIG_SPLIT(a, b, two)
+
+
 sympy.Mod.eval = classmethod(_eval)
 sympy.powsimp = _powsimp
+_FU.trig_split = _trig_split
 sympy.core.cache.clear_cache()

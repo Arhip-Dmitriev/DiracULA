@@ -3236,9 +3236,73 @@ def _simp(e: Expr) -> Expr:
     short = circular.canonical(e) if circular.knotty(e) else _circular(e)
     if short is not None:
         return short
-    out = sympy.simplify(e)
+    out = sympy.simplify(e).replace(lambda x: isinstance(x, sympy.Piecewise), _sign_cases)
     cancelled = _cancel_powers(out)
     return cancelled if sympy.count_ops(cancelled) < sympy.count_ops(out) else out
+
+
+def _sign_case(cond: sympy.Basic) -> tuple[sympy.Symbol, int] | None:
+    """``(w, r)`` for a condition on the sign of ``(-1)^(w + c)`` that holds where ``w`` is r
+    mod 2, for an integer symbol w and an integer c."""
+    if not isinstance(cond, sympy.Eq):
+        return None
+    for left, right in (cond.args, cond.args[::-1]):
+        k, power = left.as_coeff_Mul()
+        if not (abs(k) == 1 and abs(right) == 1 and power.is_Pow and power.base == -1):
+            continue
+        c, w = power.exp.as_coeff_Add()
+        if w.is_Symbol and w.is_integer and c.is_Integer:
+            return w, (int(c) + (0 if k == right else 1)) % 2
+    return None
+
+
+def _even(t: Expr) -> bool:
+    """Whether the product ``t`` is provably even: half of it is an integer, or it has a factor
+    ``p^w`` with p even and w at least 1 beside integers."""
+    if (t / 2).is_integer:
+        return True
+    for f in sympy.Mul.make_args(t):
+        if f.is_Pow and f.base.is_even and (t / f).is_integer:
+            least = _lower(f.exp)
+            if f.exp.is_integer and least is not None and least >= 1:
+                return True
+    return False
+
+
+def _at_parity(v: Expr, w: sympy.Symbol, r: int) -> Expr:
+    """``v`` with its signs evaluated for ``w`` equal to r mod 2."""
+    half = sympy.Dummy("h", integer=True, nonnegative=True)
+
+    def sign(f: Expr) -> Expr:
+        odd = [t for t in sympy.Add.make_args(expand(f.exp)) if not _even(t)]
+        return (-1) ** sympy.Add(*odd)
+
+    v = v.xreplace({w: 2 * half + r})
+    v = v.replace(lambda x: x.is_Pow and x.base == -1 and x.exp.is_integer, sign)
+    return sympy.simplify(v.xreplace({half: (w - r) / 2}))
+
+
+def _sign_cases(p: sympy.Piecewise) -> Expr:
+    """``p`` with conditions on the sign of ``(-1)^w``, each value at its parity of w and the
+    values of no parity dropped; itself for other conditions."""
+    cases: dict[int, Expr] = {}
+    held: sympy.Symbol | None = None
+    for value, cond in p.args:
+        if cond is sympy.true:
+            rest = [k for k in (0, 1) if k not in cases]
+        else:
+            found = _sign_case(cond)
+            if found is None or held not in (None, found[0]):
+                return p
+            held, rest = found[0], [k for k in found[1:] if k not in cases]
+        if held is None:
+            return p
+        cases.update({k: _at_parity(value, held, k) for k in rest})
+    if held is None or len(cases) < 2:
+        return p
+    if cases[0] == cases[1]:
+        return cases[0]
+    return sympy.Piecewise((cases[0], sympy.Eq((-1) ** held, 1)), (cases[1], True))
 
 
 def _cancel_powers(e: Expr) -> Expr:

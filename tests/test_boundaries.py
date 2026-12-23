@@ -411,3 +411,25 @@ class TestLoops:
             for step in ("B|p>", "|p> = B|p>", "I^@(n+1) B|p>")
         ]
         assert shown[0] == shown[1] == shown[2]
+
+
+class TestSignCases:
+    def test_unreachable_branches_are_dropped(self) -> None:
+        w, n = sympy.symbols("w n", integer=True, nonnegative=True)
+        sign = (-1) ** w
+        e = sympy.Piecewise(
+            (4**n * (1 + sign) / 2, sympy.Eq(sign, 1)),
+            (4**n * (3 - sign) / 4, sympy.Eq(-sign, 1)),
+            (sympy.zoo, True),
+        )
+        assert P._sign_cases(e) == 4**n
+        three = P._sign_cases(sympy.Piecewise((3, sympy.Eq(sign, -1)), (sign, True)))
+        assert [three.subs(w, k) for k in range(4)] == [1, 3, 1, 3]
+
+    def test_overlap_with_signs_of_a_parameter(self) -> None:
+        agrees(
+            "var w, n\n|a> = sum(x in 0..n){ (-1)^(x*w+x) |x>_n }\n"
+            "|b> = sum(x in 0..n){ |x>_n }\nvar r = <b|a>",
+            lambda n, w: sum((-1) ** (x * w + x) for x in range(n)),
+            grid(n=range(1, 6), w=range(4)),
+        )

@@ -450,6 +450,7 @@ class TestRefusals:
             "for j in 0..i { show(j) }",
             'var n, a\nshow(f"{n:d}")',
             "|a> = |0>^@0 - |3>",
+            "|a> = |+>_2 + |5>",
         ],
     )
     def test_ill_typed_programs_are_language_errors(self, source: str) -> None:

@@ -1086,6 +1086,7 @@ def _relayout(s: P.State, k: int, w: sympy.Expr | None, d: sympy.Expr | None) ->
     """``s`` with register k as w digits of base d; LangTypeError when a value cannot fit."""
     if w is None or d is None:
         raise LangTypeError("cannot infer a register width; give the ket a dimension |v>_d")
+    w, d = sympy.sympify(w), sympy.sympify(d)
     for t in s.terms:
         v = t.kets[k]
         if not v.is_Integer:

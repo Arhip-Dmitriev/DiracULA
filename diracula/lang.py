@@ -1144,7 +1144,7 @@ def _unify(a: P.State, b: P.State) -> tuple[P.State, P.State, list[bool]]:
                 b, a = _beside_digit(b, a, k)
     if len(a.widths) != len(b.widths):
         for one, many in ((a, b), (b, a)):
-            if len(one.widths) == 1 and _flags(one)[0] and _merged(many) is not None:
+            if len(one.widths) == 1 and _flags(one)[0] and many.widths and _merged(many):
                 w, d = _merged(many)  # type: ignore[misc]
                 one = _relayout(one, 0, w, d)
                 return (one, b, []) if many is b else (a, one, [])
@@ -1364,6 +1364,8 @@ class Interpreter:
                     O.NOTES.clear()
                     try:
                         printed = self._statement(text)
+                    except P.PathSumError as exc:
+                        raise LangError(str(exc)) from exc
                     finally:
                         notes = list(dict.fromkeys(O.NOTES))
                         O.NOTES.clear()
@@ -1578,10 +1580,10 @@ class Interpreter:
         var = p.take()
         p.take("in")
         lo_node = p.add()
-        lo = self._scalar(self._eval(lo_node, Ctx()), "a for bound")
+        lo = self._bound(self._eval(lo_node, Ctx()), "a for bound")
         inclusive = p.range_op()
         hi_node = p.add()
-        hi = self._scalar(self._eval(hi_node, Ctx()), "a for bound")
+        hi = self._bound(self._eval(hi_node, Ctx()), "a for bound")
         if not p.done():
             raise LangSyntaxError("usage: for NAME in LO..HI { ... } or LO..=HI")
         if not inclusive:
@@ -2406,8 +2408,8 @@ class Interpreter:
         merged register without ``slots``); entries are evaluated at each application."""
         size = sympy.Integer(len(node.rows)) if isinstance(node, MatrixNode) else None
         if isinstance(node, MatrixFor):
-            lo = self._scalar(self._eval_node(node.lo, ctx), "a matrix bound")
-            hi = self._scalar(self._eval_node(node.hi, ctx), "a matrix bound")
+            lo = self._bound(self._eval_node(node.lo, ctx), "a matrix bound")
+            hi = self._bound(self._eval_node(node.hi, ctx), "a matrix bound")
             if lo != 0:
                 raise LangTypeError("a matrix index range starts at 0")
             size = hi + 1 if node.inclusive else hi
@@ -2741,7 +2743,11 @@ class Interpreter:
         r = D.Renderer("ascii" if self.style == "ascii" else "unicode", self._context())
         for _, value in self._entries(node, source):
             if spec is not None:
-                texts.append(format(_python(value, source), spec))
+                concrete = _python(value, source)
+                try:
+                    texts.append(format(concrete, spec))
+                except (ValueError, TypeError) as exc:
+                    raise LangTypeError(f"cannot format {source} with :{spec}") from exc
                 continue
             try:
                 texts.append(_plain(value, source))
@@ -3001,6 +3007,24 @@ class Interpreter:
             return "a channel"
         return "a scalar"
 
+    def _bound(self, v: object, where: str, ctx: Ctx | None = None) -> sympy.Expr:
+        """The end of a range: a finite number that may be an integer, also where the running
+        indices of ``ctx`` are at their first values."""
+        x = self._number(self._scalar(v, where), where)
+        if x.is_integer is False or x.has(sympy.zoo, sympy.nan, sympy.oo, -sympy.oo):
+            raise LangTypeError(f"{where} must be an integer, got {x}")
+        for name, local in ctx.locals.items() if ctx is not None else ():
+            b = local.bound
+            if b is not None and x.subs(b.symbol, b.lo).has(sympy.zoo, sympy.nan):
+                raise LangTypeError(f"{where} is undefined at {name} = {b.lo}")
+        return x
+
+    def _number(self, v: sympy.Expr, where: str) -> sympy.Expr:
+        """``v``, refused when it is a truth value."""
+        if isinstance(v, _TRUTHS):
+            raise LangTypeError(f"{where} needs a number, got a truth value")
+        return v
+
     def _scalar(self, v: object, where: str) -> sympy.Expr:
         if isinstance(v, sympy.Basic):
             return v
@@ -3226,8 +3250,8 @@ class Interpreter:
         return P.basis(value, width, dim)
 
     def _sum(self, node: SumNode, ctx: Ctx) -> object:
-        lo = self._scalar(self._eval_node(node.lo, ctx), "a sum bound")
-        hi = self._scalar(self._eval_node(node.hi, ctx), "a sum bound")
+        lo = self._bound(self._eval_node(node.lo, ctx), "a sum bound", ctx)
+        hi = self._bound(self._eval_node(node.hi, ctx), "a sum bound", ctx)
         if not node.inclusive:
             hi = hi - 1
         b = P.new_bound(node.var, lo, hi)
@@ -3236,6 +3260,7 @@ class Interpreter:
             terms = tuple(P.Term(t.amp, (b,) + t.bound, t.kets) for t in body.terms)
             return _flex(P.simplify(P.State(body.widths, terms, body.bra, body.dims)), _flags(body))
         if isinstance(body, sympy.Basic):
+            self._number(body, "a sum")
             running = [v.bound for v in ctx.locals.values() if v.bound is not None]
             if not P._summable(b, running):
                 hi = lo - 1 + sympy.Max(0, P.expand(hi - lo + 1))
@@ -3256,6 +3281,9 @@ class Interpreter:
         raise LangTypeError(f"{op} on {self._kind(a)} and {self._kind(b)} is not defined")
 
     def _mul(self, a: object, b: object) -> object:
+        for v in (a, b):
+            if isinstance(v, sympy.Basic):
+                self._number(v, "a product")
         if isinstance(a, sympy.Basic) and isinstance(b, sympy.Basic):
             return a * b
         if isinstance(a, sympy.Basic):
@@ -3366,8 +3394,8 @@ class Interpreter:
         if isinstance(node, SetNode):
             return [k for item in node.items for k in self._kraus(item, ctx)]
         if isinstance(node, SumNode):
-            lo = self._scalar(self._eval_node(node.lo, ctx), "a sum bound")
-            hi = self._scalar(self._eval_node(node.hi, ctx), "a sum bound")
+            lo = self._bound(self._eval_node(node.lo, ctx), "a sum bound", ctx)
+            hi = self._bound(self._eval_node(node.hi, ctx), "a sum bound", ctx)
             b = P.new_bound(node.var, lo, hi if node.inclusive else hi - 1)
             inner = ctx.child(node.var, Local(b.symbol, bound=b))
             return [(op, (b,) + bs) for op, bs in self._kraus(node.body, inner)]
@@ -3659,7 +3687,13 @@ class Interpreter:
                 ">": sympy.Gt,
                 ">=": sympy.Ge,
             }[op]
-            return rel(a, b)
+            try:
+                return rel(a, b)
+            except TypeError as exc:
+                raise LangTypeError(f"{op} compares real numbers, got {a} and {b}") from exc
+        for v in (a, b):
+            if isinstance(v, sympy.Basic):
+                self._number(v, op)
         if op == "*":
             if isinstance(a, P.Operator) and isinstance(b, P.Operator):
                 return P.Compose((a, b))
@@ -3715,6 +3749,11 @@ class Interpreter:
         raise LangSyntaxError(f"unknown operator {op}")
 
 
+_TRUTHS = (
+    sympy.core.relational.Relational,
+    sympy.logic.boolalg.BooleanAtom,
+    sympy.logic.boolalg.BooleanFunction,
+)
 _CHANNELS = (O.Channel, O.ChannelSeq, O.ChannelTensor, O.ChannelAt)
 _DENS_EVENTS = ("dapply", "pmeasure", "dassign")
 

@@ -433,3 +433,25 @@ class TestSignCases:
             lambda n, w: sum((-1) ** (x * w + x) for x in range(n)),
             grid(n=range(1, 6), w=range(4)),
         )
+
+
+class TestRefusals:
+    @pytest.mark.parametrize(
+        "source",
+        [
+            "show((1 < 2) + 1)",
+            "show(2 * (1 < 2))",
+            "show(2 ^ (1 == 2))",
+            "show(i > 3)",
+            "show(sum(j in 0..pi){ j })",
+            "show(sum(j in 0..1/0){ j })",
+            "show(sum(j in 0..2){ |j> == |j> })",
+            "var n\nshow(sum(j in 0..n){ sum(k in 0..1/j){ 2^k } })",
+            "for j in 0..i { show(j) }",
+            'var n, a\nshow(f"{n:d}")',
+            "|a> = |0>^@0 - |3>",
+        ],
+    )
+    def test_ill_typed_programs_are_language_errors(self, source: str) -> None:
+        with pytest.raises(LangError):
+            Interpreter().execute(source)

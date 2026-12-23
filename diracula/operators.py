@@ -1074,7 +1074,9 @@ def operator_trace(op: P.Operator, widths: Sequence[Expr], dims: Sequence[Expr])
         return close_sums(P.tidy(P.inner(P.dagger(phi), image)))
 
 
-def _reduce_mod(e: sympy.Mod) -> Expr:
+def _reduce_mod(e: Expr) -> Expr:
+    if not isinstance(e, sympy.Mod):
+        return e
     a, m = e.args
     if nonnegative(a) and positive(m - a):
         return a
